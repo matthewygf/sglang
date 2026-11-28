@@ -70,7 +70,9 @@ def forward_triton_dcp_partial(
             supports_sparse_mla_decode_mxfp4_gfx950,
         )
 
-        if supports_sparse_mla_decode_mxfp4_gfx950(q_nope, kv_cache, layer.v_head_dim):
+        if supports_sparse_mla_decode_mxfp4_gfx950(
+            q_nope, q_rope, kv_cache, layer.v_head_dim
+        ):
             o, lse = sparse_mla_decode_mxfp4_gfx950(
                 q_nope=q_nope,
                 q_rope=q_rope,

@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sysconfig
 import tempfile
+from unittest import TestCase
 
 import torch
 
@@ -25,7 +26,7 @@ D, DR, TOPK = 512, 64, 2048
 SM = 1 / math.sqrt(D + DR)
 MODULE = "sglang.kernels.ops.attention.dsa.sparse_mla_decode_mxfp4_gfx950"
 HEADER = "attention/sparse_mla_decode_mxfp4_gfx950.cuh"
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[5] / "python/sglang"
 
 
 def magnitudes(device):
@@ -137,7 +138,10 @@ def t0a():
     mod = importlib.import_module(MODULE)
     assert Path(mod.__file__).resolve() == files[1].resolve(), mod.__file__
     assert not mod.supports_sparse_mla_decode_mxfp4_gfx950(
-        torch.empty(1, 16, D, dtype=torch.bfloat16), torch.empty(1, 1, 400, dtype=torch.uint8), D
+        torch.empty(1, 16, D, dtype=torch.bfloat16),
+        torch.empty(1, 16, DR, dtype=torch.bfloat16),
+        torch.empty(1, 1, 400, dtype=torch.uint8),
+        D,
     )
     print("T0a PASS: py_compile (3 files), isolated native-wrapper import, CPU guard rejected")
 
@@ -306,7 +310,32 @@ def t4():
             print(f"T4 PASS R={R} S={S}: MX ref {ref_error}; vs unsplit {split_error}")
 
 
+def check_q_alignment_guards():
+    mod = importlib.import_module(MODULE)
+    q = torch.empty((2, 16, D), device="cuda", dtype=torch.bfloat16)
+    qr = torch.empty((2, 16, DR), device=q.device, dtype=q.dtype)
+    kv = torch.empty((2, 1, 400), device=q.device, dtype=torch.uint8)
+    assert mod.supports_sparse_mla_decode_mxfp4_gfx950(q, qr, kv, D)
+
+    def bad_layouts(t):
+        _, H, width = t.shape
+        # Misalign one property at a time while keeping the same shape.
+        yield torch.empty(t.numel() + 1, device=t.device, dtype=t.dtype)[1:].view_as(t)
+        for strides in ((H * width + 1, width, 1), (H * (width + 1), width + 1, 1)):
+            yield torch.empty_strided(t.shape, strides, device=t.device, dtype=t.dtype)
+
+    idx = torch.zeros((2, 1, 1), device=q.device, dtype=torch.int32)
+    lengths = torch.ones(2, device=q.device, dtype=torch.int32)
+    invalid = [(bad, qr) for bad in bad_layouts(q)] + [(q, bad) for bad in bad_layouts(qr)]
+    for bad_q, bad_qr in invalid:
+        assert not mod.supports_sparse_mla_decode_mxfp4_gfx950(bad_q, bad_qr, kv, D)
+        with TestCase().assertRaisesRegex(ValueError, "supported Q/KV layouts"):
+            native(bad_q, bad_qr, kv, idx, lengths)
+    print("T5 PASS: rejected misaligned Q NoPE/RoPE bases and row/head strides")
+
+
 def t5():
+    check_q_alignment_guards()
     lengths = [0, 1, 31, 32, 33, 64, 65, 96, 97, 2048]
     for H in (16, 128):
         args, _ = inputs(len(lengths), H, lengths, 416)
