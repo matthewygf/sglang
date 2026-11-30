@@ -3394,6 +3394,9 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        if envs.SGLANG_AMD_SDMA_OVERLAP.get() and torch.version.hip is not None:
+            # Post-capture CCO SDMA VMM window (514 MiB) + Anvil queues + side-stream scratch.
+            rest_memory -= 2.0
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)

@@ -10,6 +10,10 @@ def reserve_runtime_memory(*, device: str, gpu_id: int) -> None:
     # HSA allocates a new hardware queue's scratch outside torch and aborts the process
     # (HSA_STATUS_ERROR_OUT_OF_RESOURCES) when none is free, so cap torch's share.
     reserve_gb = envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.get()
+    if envs.SGLANG_AMD_SDMA_OVERLAP.get():
+        # CCO SDMA allocates a 514 MiB VMM window + 7-peer mappings + Anvil
+        # SDMA queues + side-stream AQL scratch outside torch's allocator.
+        reserve_gb += 2.0
     if not (device == "cuda" and reserve_gb > 0 and is_gfx95_supported()):
         return
     total = torch.cuda.get_device_properties(gpu_id).total_memory

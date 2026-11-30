@@ -6,7 +6,7 @@ which imports this mixin. ROCm keeps the multicast all-reduce fusion disabled.
 
 from __future__ import annotations
 
-from functools import cache, cached_property
+from functools import cached_property
 from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
@@ -15,6 +15,14 @@ import torch
 from sglang.kernels.jit.utils import cache_once
 from sglang.srt.configs.model_config import is_kimi_k31
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed.device_communicators.mori_sdma_overlap import (
+    get_eager_tp_side_stream as _hip_moe_side_stream,
+)
+from sglang.srt.distributed.device_communicators.mori_sdma_overlap import (
+    sdma_overlap_enabled,
+    try_start_sdma_all_gather,
+    try_start_sdma_reduce_scatter,
+)
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -38,6 +46,7 @@ if TYPE_CHECKING:
 
 _is_gfx95 = is_gfx95_supported()
 _use_aiter = is_hip() and get_bool_env_var("SGLANG_USE_AITER")
+_use_sdma_overlap = sdma_overlap_enabled()
 if _is_gfx95:
     from sglang.kernels.ops.attention import k3_attn_res_read_hip
     from sglang.kernels.ops.gemm import kimi_k3_latent_tail_hip
@@ -72,13 +81,6 @@ class NextAttnRead(msgspec.Struct, frozen=True):
     comm: LLComm
     # the largest batch the column tail takes
     max_tokens: int
-
-
-@cache
-def _hip_moe_side_stream(device: torch.device) -> torch.cuda.Stream:
-    # One per device, shared by every MoE layer: layers run in order, and each
-    # joins the side stream back before its tail.
-    return torch.cuda.Stream(device=device)
 
 
 def _run_on_side_stream(
@@ -424,31 +426,50 @@ class KimiK3MoEHipMixin:
         side_stream = _eager_side_stream()
         # the TP-sharded shared experts read every row; gathered under the front GEMM
         normed_all = normed.new_empty(self.tp_size * normed.shape[0], normed.shape[1])
-        _run_on_side_stream(
-            side_stream,
-            lambda: tp_group.all_gather_into_tensor(normed_all, normed.contiguous()),
-        )
-        fused = _k3_bf16_gemm(
-            normed, self._front_w[self._front_sizes[0] :], out_dtype=torch.float32
-        )
-        router_logits, routed_input = torch.split(fused, self._front_sizes[1:], dim=-1)
-        topk_output = self.topk(normed, router_logits)
-        top_k = topk_output.topk_ids.shape[1]
-        # ids ride bit-cast beside the weights
-        topk = torch.cat(
-            [
-                topk_output.topk_ids.to(torch.int32).view(torch.float32),
-                topk_output.topk_weights.to(torch.float32),
-            ],
-            dim=-1,
-        )
-        a, a_scale = quant_mxfp8(routed_input.to(normed.dtype))
-        # one gather for the routed input, its scales and the top-k; bytes travel
-        # as bf16 pairs
-        topk_bytes = topk.view(torch.uint8)
-        widths = (a.shape[1], a_scale.shape[1], topk_bytes.shape[1])
-        packed = torch.cat([a, a_scale, topk_bytes], dim=-1)
-        packed_all = packed.new_empty(self.tp_size * packed.shape[0], packed.shape[1])
+        sdma_ag = None
+        try:
+            if _use_sdma_overlap and side_stream is not None:
+                sdma_ag = try_start_sdma_all_gather(
+                    normed_all, normed, tp_group, side_stream
+                )
+            if sdma_ag is None:
+                _run_on_side_stream(
+                    side_stream,
+                    lambda: tp_group.all_gather_into_tensor(
+                        normed_all, normed.contiguous()
+                    ),
+                )
+            fused = _k3_bf16_gemm(
+                normed, self._front_w[self._front_sizes[0] :], out_dtype=torch.float32
+            )
+            router_logits, routed_input = torch.split(
+                fused, self._front_sizes[1:], dim=-1
+            )
+            topk_output = self.topk(normed, router_logits)
+            top_k = topk_output.topk_ids.shape[1]
+            # ids ride bit-cast beside the weights
+            topk = torch.cat(
+                [
+                    topk_output.topk_ids.to(torch.int32).view(torch.float32),
+                    topk_output.topk_weights.to(torch.float32),
+                ],
+                dim=-1,
+            )
+            a, a_scale = quant_mxfp8(routed_input.to(normed.dtype))
+            # one gather for the routed input, its scales and the top-k; bytes travel
+            # as bf16 pairs
+            topk_bytes = topk.view(torch.uint8)
+            widths = (a.shape[1], a_scale.shape[1], topk_bytes.shape[1])
+            packed = torch.cat([a, a_scale, topk_bytes], dim=-1)
+            packed_all = packed.new_empty(
+                self.tp_size * packed.shape[0], packed.shape[1]
+            )
+            # MORI's wait may host-sync; enqueue all overlapped work before it.
+            if sdma_ag is not None:
+                sdma_ag.finish()
+        finally:
+            if sdma_ag is not None:
+                sdma_ag.abort()
         # behind the normed gather on the side stream
         _run_on_side_stream(
             side_stream,
@@ -493,17 +514,36 @@ class KimiK3MoEHipMixin:
             self.shared_experts.down_proj.weight,
         )
         shared = shared_rows.new_empty(rows, shared_rows.shape[1])
-        _run_on_side_stream(
-            side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
-        )
-        latent_rows = normed.new_empty(rows * self.tp_size, self.moe_hidden_size)
-        # bf16 rows of the latent's shape; the experts read a_mx instead
-        latent_shape = normed.new_empty(1, 1).expand(num_tokens, self.moe_hidden_size)
-        self._run_a8w4(
-            latent_shape, topk_ids, topk_weights, latent_rows[:num_tokens], a_mx=a_mx
-        )
-        latent_rows[num_tokens:].zero_()
-        latent = latent_rows.new_empty(rows, self.moe_hidden_size)
+        sdma_rs = None
+        try:
+            if _use_sdma_overlap and side_stream is not None:
+                sdma_rs = try_start_sdma_reduce_scatter(
+                    shared, shared_rows, tp_group, side_stream
+                )
+            if sdma_rs is None:
+                _run_on_side_stream(
+                    side_stream,
+                    lambda: tp_group.reduce_scatter_tensor(shared, shared_rows),
+                )
+            latent_rows = normed.new_empty(rows * self.tp_size, self.moe_hidden_size)
+            # bf16 rows of the latent's shape; the experts read a_mx instead
+            latent_shape = normed.new_empty(1, 1).expand(
+                num_tokens, self.moe_hidden_size
+            )
+            self._run_a8w4(
+                latent_shape,
+                topk_ids,
+                topk_weights,
+                latent_rows[:num_tokens],
+                a_mx=a_mx,
+            )
+            latent_rows[num_tokens:].zero_()
+            latent = latent_rows.new_empty(rows, self.moe_hidden_size)
+            if sdma_rs is not None:
+                sdma_rs.finish()
+        finally:
+            if sdma_rs is not None:
+                sdma_rs.abort()
         _run_on_side_stream(
             side_stream, lambda: tp_group.reduce_scatter_tensor(latent, latent_rows)
         )
