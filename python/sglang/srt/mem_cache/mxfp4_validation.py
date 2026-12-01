@@ -37,7 +37,7 @@ def validate_mxfp4_args(cfg, *, is_hip: bool, final: bool = False) -> None:
         "--enable-kv-cache-sharding": cfg.enable_kv_cache_sharding,
         "--disaggregation-mode": cfg.disaggregation_mode != "null",
         "--enable-pd-role-switch": cfg.enable_pd_role_switch,
-        "--speculative-algorithm": cfg.speculative_algorithm is not None and not dflash,
+        "--speculative-algorithm": cfg.speculative_algorithm not in (None, "DFLASH", "DSPARK"),
         "--prefill-only-disable-kv-cache": cfg.prefill_only_disable_kv_cache,
         "--enable-dsa-fp4-indexer": cfg.enable_dsa_fp4_indexer,
     }

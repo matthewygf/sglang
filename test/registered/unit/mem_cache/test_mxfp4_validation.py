@@ -433,6 +433,22 @@ def test_other_target_dtypes_return_early(dtype):
     validate_mxfp4_args(cfg, is_hip=False, final=True)
 
 
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("draft_dtype", [None, "bfloat16", "mxfp4"])
+def test_mxfp4_dspark_admits_only_non_mxfp4_draft_pools(final, draft_dtype):
+    cfg = config(
+        speculative_algorithm="DSPARK",
+        speculative_draft_kv_cache_dtype=draft_dtype,
+        speculative_draft_model_path="/models/dspark-draft",
+        page_size=64,
+    )
+    if draft_dtype == "mxfp4":
+        with pytest.raises(ValueError, match="does not support speculative draft pools"):
+            validate_mxfp4_args(cfg, is_hip=True, final=final)
+    else:
+        validate_mxfp4_args(cfg, is_hip=True, final=final)
+
+
 def test_mxfp4_draft_is_rejected_even_for_other_target():
     # The draft-pool rejection sits before the non-MXFP4 early return on purpose.
     cfg = SimpleNamespace(
