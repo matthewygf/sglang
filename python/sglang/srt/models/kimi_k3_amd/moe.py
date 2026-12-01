@@ -21,6 +21,7 @@ from sglang.srt.distributed.device_communicators.mori_sdma_overlap import (
 from sglang.srt.distributed.device_communicators.mori_sdma_overlap import (
     sdma_overlap_enabled,
     try_start_sdma_all_gather,
+    try_start_sdma_all_gather_1hop,
     try_start_sdma_reduce_scatter,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -65,6 +66,8 @@ _COLUMN_TAIL_MAX_TOKENS_K31 = 384
 # shared-expert all-reduce.
 _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS = 2048
 _ROW_SHARDED_TAIL_MIN_TOKENS = 4096
+_NORMED_SDMA_AG_MIN_TOKENS = 8192
+_PACKED_SDMA_AG_MIN_TOKENS = 4096
 # from here sglang's A8W4 GEMMs beat AITER's fused_moe (MI350X)
 _A8W4_MOE_MIN_TOKENS = 2048
 
@@ -425,14 +428,17 @@ class KimiK3MoEHipMixin:
         tp_group = get_parallel().tp_group
         side_stream = _eager_side_stream()
         # the TP-sharded shared experts read every row; gathered under the front GEMM
-        normed_all = normed.new_empty(self.tp_size * normed.shape[0], normed.shape[1])
-        sdma_ag = None
+        normed_ag_1hop = packed_ag = None
+        use_sdma = _use_sdma_overlap and side_stream is not None
         try:
-            if _use_sdma_overlap and side_stream is not None:
-                sdma_ag = try_start_sdma_all_gather(
-                    normed_all, normed, tp_group, side_stream
+            if use_sdma and num_tokens >= _NORMED_SDMA_AG_MIN_TOKENS:
+                normed_ag_1hop, normed_all = try_start_sdma_all_gather_1hop(
+                    normed, tp_group, side_stream
                 )
-            if sdma_ag is None:
+            if normed_ag_1hop is None:
+                normed_all = normed.new_empty(
+                    self.tp_size * normed.shape[0], normed.shape[1]
+                )
                 _run_on_side_stream(
                     side_stream,
                     lambda: tp_group.all_gather_into_tensor(
@@ -464,18 +470,14 @@ class KimiK3MoEHipMixin:
             packed_all = packed.new_empty(
                 self.tp_size * packed.shape[0], packed.shape[1]
             )
-            # Enqueue the overlapped work before finishing the gather.
-            # Legacy MORI may host-sync; CCO only enqueues GPU work.
-            if sdma_ag is not None:
-                sdma_ag.finish()
-        finally:
-            if sdma_ag is not None:
-                sdma_ag.abort()
-        # Shared experts only need the normed gather, not the packed gather.
-        normed_ready = side_stream.record_event() if side_stream is not None else None
-        packed_ag = None
-        try:
-            if _use_sdma_overlap and side_stream is not None:
+            # Shared experts only need the normed gather, not the packed gather.
+            if normed_ag_1hop is not None:
+                normed_ready = normed_ag_1hop.finish()
+            else:
+                normed_ready = (
+                    side_stream.record_event() if side_stream is not None else None
+                )
+            if use_sdma and num_tokens >= _PACKED_SDMA_AG_MIN_TOKENS:
                 packed_ag = try_start_sdma_all_gather(
                     packed_all.view(torch.bfloat16),
                     packed.view(torch.bfloat16),
@@ -499,10 +501,15 @@ class KimiK3MoEHipMixin:
                 normed_ready,
                 normed,
                 normed_all,
+                normed_ag_1hop,
             )
         except BaseException:
-            if packed_ag is not None:
-                packed_ag.abort()
+            try:
+                if packed_ag is not None:
+                    packed_ag.abort()
+            finally:
+                if normed_ag_1hop is not None:
+                    normed_ag_1hop.abort()
             raise
         return True
 
@@ -523,6 +530,7 @@ class KimiK3MoEHipMixin:
             normed_ready,
             normed,
             normed_all,
+            normed_ag_1hop,
         ) = self._row_front_out
         self._row_front_out = None
         try:
@@ -532,11 +540,15 @@ class KimiK3MoEHipMixin:
             if normed_ready is not None:
                 torch.cuda.current_stream().wait_event(normed_ready)
             # fp32 gate_up into the SiTU, as the fused front feeds it
-            gate_up = _k3_bf16_gemm(
-                normed_all,
-                self.shared_experts.gate_up_proj.weight,
-                out_dtype=torch.float32,
-            )
+            try:
+                gate_up = _k3_bf16_gemm(
+                    normed_all,
+                    self.shared_experts.gate_up_proj.weight,
+                    out_dtype=torch.float32,
+                )
+            finally:
+                if normed_ag_1hop is not None:
+                    normed_ag_1hop.release_credit(torch.cuda.current_stream())
             shared_rows = _k3_bf16_gemm(
                 self.shared_experts.act_fn(gate_up),
                 self.shared_experts.down_proj.weight,
@@ -546,8 +558,12 @@ class KimiK3MoEHipMixin:
             if side_stream is not None:
                 torch.cuda.current_stream().wait_stream(side_stream)
         finally:
-            if packed_ag is not None:
-                packed_ag.abort()
+            try:
+                if packed_ag is not None:
+                    packed_ag.abort()
+            finally:
+                if normed_ag_1hop is not None:
+                    normed_ag_1hop.abort()
         a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
         topk_all = topk_all.contiguous().view(torch.float32)
         a_mx = (a_all.contiguous(), scale_all.contiguous())

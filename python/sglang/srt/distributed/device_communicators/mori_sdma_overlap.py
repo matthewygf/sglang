@@ -28,7 +28,7 @@ from sglang.srt.distributed.device_communicators.mori_ccosdma_rs import (
 )
 from sglang.srt.environ import envs
 
-from .mori_ccosdma_ag import CcoSdmaAllGather
+from .mori_ccosdma_ag import CcoSdmaAllGather, CcoSdmaOneHopAllGather
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,14 @@ def _eligible_group(tp_group) -> bool:
     )
 
 
-def _eligible(output: torch.Tensor, input: torch.Tensor, tp_group, stream) -> bool:
+def _eligible(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    tp_group,
+    stream,
+    *,
+    allow_1hop_borrow=False,
+) -> bool:
     if not sdma_overlap_enabled():
         return False
     if _owner is tp_group and _state is not None:
@@ -71,7 +78,7 @@ def _eligible(output: torch.Tensor, input: torch.Tensor, tp_group, stream) -> bo
             raise RuntimeError(
                 "MORI SDMA state is tainted; restart the TP worker group"
             )
-        if _state.has_pending():
+        if _state.has_pending(allow_1hop_borrow=allow_1hop_borrow):
             raise RuntimeError("A MORI SDMA operation is already pending")
     return (
         stream is not None
@@ -95,7 +102,7 @@ def _eligible(output: torch.Tensor, input: torch.Tensor, tp_group, stream) -> bo
 @dataclass
 class _Collective:
     op: Any
-    pending: Optional[_SdmaOp] = None
+    pending: Optional[_SdmaOp | SdmaOneHopAllGather] = None
 
 
 @dataclass
@@ -104,12 +111,18 @@ class _SdmaState:
     a2a: Optional[_Collective] = None
     cco_rs: Optional[_Collective] = None
     cco_ag: Optional[_Collective] = None
+    cco_ag_1hop: Optional[_Collective] = None
     stream: Optional[torch.cuda.Stream] = None
     recv_buf: Optional[torch.Tensor] = None
     tainted: bool = False
 
-    def has_pending(self) -> bool:
-        return any(
+    def has_pending(self, *, allow_1hop_borrow=False) -> bool:
+        # The packed AG can proceed on its independent window/communicator
+        # once the normed gather has enqueued its side-stream ready event.
+        onehop = self.cco_ag_1hop.pending if self.cco_ag_1hop is not None else None
+        return (
+            onehop is not None and not (allow_1hop_borrow and onehop.ready is not None)
+        ) or any(
             c is not None and c.pending is not None
             for c in (self.ag, self.a2a, self.cco_rs, self.cco_ag)
         )
@@ -264,6 +277,19 @@ def maybe_init_sdma_overlap(
                     raise
                 except Exception as exc:
                     logger.warning("CCO SDMA AllGather unavailable: %s", exc)
+                try:
+                    cco_ag_1hop = _init_step(
+                        group,
+                        lambda: CcoSdmaOneHopAllGather.try_create(
+                            tp_group, _CCO_MAX_SHARD_BYTES, stream
+                        ),
+                    )
+                    if cco_ag_1hop is not None:
+                        state.cco_ag_1hop = _Collective(cco_ag_1hop)
+                except MoriHipInitError:
+                    raise
+                except Exception as exc:
+                    logger.warning("One-hop CCO SDMA AllGather unavailable: %s", exc)
 
     # Never mix CCO with process-global SHMEM. If only CCO RS is available,
     # callers fall back to ordinary TP AllGather instead of a legacy heap.
@@ -372,6 +398,75 @@ class SdmaAllGather(_SdmaOp):
 
 
 @dataclass
+class SdmaOneHopAllGather:
+    state: _SdmaState
+    collective: _Collective
+    stream: torch.cuda.Stream
+    ready: Optional[torch.cuda.Event] = None
+
+    def finish(self) -> torch.cuda.Event:
+        """Record when the already-enqueued gather has finished on the side stream."""
+        if self.collective.pending is not self or self.ready is not None:
+            raise RuntimeError("One-hop MORI SDMA gather is not awaiting finish")
+        self.ready = self.stream.record_event()
+        return self.ready
+
+    def _release_credit(self, stream: torch.cuda.Stream) -> None:
+        try:
+            self.collective.op.release_credit(stream)
+        except BaseException:
+            self.state.tainted = True
+            raise
+        finally:
+            self.collective.pending = None
+
+    def release_credit(self, stream: torch.cuda.Stream) -> None:
+        """Enqueue after the last read of the gathered view on the compute stream."""
+        if self.collective.pending is not self or self.ready is None:
+            raise RuntimeError("One-hop MORI SDMA gather is not ready to release")
+        self._release_credit(stream)
+
+    def abort(self) -> None:
+        """Join the side stream and return credit for a gather not yet released."""
+        if self.collective.pending is not self:
+            return
+        self.state.tainted = True
+        try:
+            current = torch.cuda.current_stream(self.stream.device)
+            current.wait_stream(self.stream)
+            self._release_credit(current)
+        except Exception:
+            logger.exception("Failed to drain aborted one-hop MORI SDMA gather")
+
+
+def try_start_sdma_all_gather_1hop(
+    input: torch.Tensor, tp_group, stream: torch.cuda.Stream
+) -> tuple[Optional[SdmaOneHopAllGather], Optional[torch.Tensor]]:
+    if (
+        tp_group.world_size != _MAX_TP_SIZE
+        or not _eligible(input, input, tp_group, stream)
+        or not _cco_shard_supported(input.nbytes)
+        or input.data_ptr() % 16
+    ):
+        return None, None
+    state = _get_state(tp_group, stream)
+    if state is None or state.cco_ag_1hop is None:
+        return None, None
+    collective = state.cco_ag_1hop
+    stream.wait_stream(torch.cuda.current_stream(input.device))
+    handle = SdmaOneHopAllGather(state, collective, stream)
+    collective.pending = handle
+    try:
+        output = collective.op.post_sdma(input, stream=stream)
+    except BaseException:
+        # A throwing post may have launched part of the protocol.
+        state.tainted = True
+        collective.pending = None
+        raise
+    return handle, output
+
+
+@dataclass
 class SdmaReduceScatter(_SdmaOp):
     recv_buf: Optional[torch.Tensor] = None
 
@@ -400,7 +495,7 @@ class SdmaReduceScatter(_SdmaOp):
 def try_start_sdma_all_gather(
     output: torch.Tensor, input: torch.Tensor, tp_group, stream: torch.cuda.Stream
 ) -> Optional[SdmaAllGather]:
-    if not _eligible(output, input, tp_group, stream):
+    if not _eligible(output, input, tp_group, stream, allow_1hop_borrow=True):
         return None
     if output.shape[0] != input.shape[0] * tp_group.world_size:
         return None

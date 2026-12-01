@@ -91,6 +91,9 @@ def fake_mori(monkeypatch):
         overlap.CcoSdmaReduceScatter, "try_create", Mock(return_value=None)
     )
     monkeypatch.setattr(overlap.CcoSdmaAllGather, "try_create", Mock(return_value=None))
+    monkeypatch.setattr(
+        overlap.CcoSdmaOneHopAllGather, "try_create", Mock(return_value=None)
+    )
 
     names = ["mori", "mori.ccl", "mori.ccl.collective", "mori.shmem", "mori.shmem.api"]
     mori, ccl, collective, shmem, api = [ModuleType(name) for name in names]
@@ -353,11 +356,94 @@ def test_cco_all_gather_setup_failure(eager_hip, fake_mori, caplog, failure):
         assert overlap._state.cco_ag is None
         assert overlap._state.cco_rs.op is rs
         assert overlap._state.stream is stream
-        assert overlap.try_start_sdma_all_gather(*_tensors(False), group, stream) is None
-        assert ("CCO SDMA AllGather unavailable:" in caplog.text) == (failure is not None)
+        assert (
+            overlap.try_start_sdma_all_gather(*_tensors(False), group, stream) is None
+        )
+        assert ("CCO SDMA AllGather unavailable:" in caplog.text) == (
+            failure is not None
+        )
     create.assert_called_once()
     fake_mori.shmem.shmem_init_attr.assert_not_called()
     fake_mori.ccl.AllgatherSdma.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "guard", ["capture", "too_large", "size", "pointer", "unavailable"]
+)
+def test_onehop_declines_before_post(monkeypatch, eager_hip, fake_mori, guard):
+    group, side, _ = eager_hip
+    overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+    op = Mock()
+    if guard != "unavailable":
+        overlap.CcoSdmaOneHopAllGather.try_create.return_value = op
+    overlap.maybe_init_sdma_overlap(group, stream=side)
+    _, source = _tensors(False)
+    if guard == "capture":
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    elif guard == "too_large":
+        source = torch.empty(
+            (overlap._CCO_MAX_SHARD_BYTES // 2 + 8,), dtype=source.dtype
+        )
+    elif guard == "size":
+        source = torch.empty(6, dtype=source.dtype)
+    elif guard == "pointer":
+        source = torch.empty(12, dtype=source.dtype)[4:]
+        assert source.data_ptr() % 16 == 8 and source.nbytes % 16 == 0
+    assert overlap.try_start_sdma_all_gather_1hop(source, group, side) == (None, None)
+    op.post_sdma.assert_not_called()
+    side.wait_stream.assert_not_called()
+    assert not overlap._state.has_pending()
+
+
+@pytest.mark.parametrize("action", ["release", "abort", "release_failure"])
+def test_onehop_handle_pairs_enqueues(eager_hip, fake_mori, action):
+    group, side, compute = eager_hip
+    overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+    calls = Mock()
+    op = overlap.CcoSdmaOneHopAllGather.try_create.return_value = calls.op
+    side.record_event = calls.record_event
+    compute.wait_stream = calls.join_stream
+    compute.wait_event = calls.wait_event
+    target, source = _tensors(False)
+    op.post_sdma.return_value = target
+    handle, view = overlap.try_start_sdma_all_gather_1hop(source, group, side)
+    assert view is target
+    overlap.CcoSdmaOneHopAllGather.try_create.assert_called_once_with(
+        group, overlap._CCO_MAX_SHARD_BYTES, side
+    )
+    side.wait_stream.assert_called_once_with(compute)
+    op.post_sdma.assert_called_once_with(source, stream=side)
+    with pytest.raises(RuntimeError, match="already pending"):
+        overlap.try_start_sdma_all_gather(target, source, group, side)
+    with pytest.raises(RuntimeError, match="not ready"):
+        handle.release_credit(compute)
+    if action == "abort":
+        handle.abort()
+        assert [call[0] for call in calls.mock_calls] == [
+            "op.post_sdma",
+            "join_stream",
+            "op.release_credit",
+        ]
+    else:
+        compute.wait_event(handle.finish())
+        assert overlap._state.has_pending()
+        assert not overlap._state.has_pending(allow_1hop_borrow=True)
+        if action == "release_failure":
+            op.release_credit.side_effect = ValueError("launch failed")
+            with pytest.raises(ValueError, match="launch failed"):
+                handle.release_credit(compute)
+        else:
+            handle.release_credit(compute)
+        assert [call[0] for call in calls.mock_calls] == [
+            "op.post_sdma",
+            "record_event",
+            "wait_event",
+            "op.release_credit",
+        ]
+    handle.abort()  # Never return credit twice.
+    op.release_credit.assert_called_once_with(compute)
+    assert not overlap._state.has_pending()
+    assert overlap._state.tainted == (action != "release")
 
 
 def test_reduce_scatter_uses_peer_word_count_and_fp32_sum(eager_hip, fake_mori):
@@ -463,11 +549,17 @@ def test_cco_reduce_scatter_split_enqueue(monkeypatch, eager_hip, fake_mori, laz
     assert overlap._state.ag is overlap._state.a2a is None
     assert not overlap._state.has_pending()
     assert not overlap._state.tainted
-    assert overlap.try_start_sdma_all_gather(*_tensors(False), group, side_stream) is None
+    assert (
+        overlap.try_start_sdma_all_gather(*_tensors(False), group, side_stream) is None
+    )
     plan = overlap.make_row_chunk_plan(T, WORLD_SIZE, 2)
     consume = Mock(side_effect=AssertionError("no legacy AG"))
     assert not overlap.try_chunked_sdma_all_gather(
-        _tensors(False)[1], plan=plan, group=group, side_stream=side_stream, consume=consume
+        _tensors(False)[1],
+        plan=plan,
+        group=group,
+        side_stream=side_stream,
+        consume=consume,
     )
     consume.assert_not_called()
 
@@ -603,23 +695,28 @@ def test_collective_error_taints_group(eager_hip, fake_mori, kind, failure):
 
 
 @pytest.mark.parametrize(
-    "mode",
+    "mode,num_tokens",
     [
-        "enabled",
-        "cco_ag",
-        "disabled",
-        "declined",
-        "ag_error",
-        "packed_error",
-        "cco_packed_error",
-        "rs_error",
+        ("enabled", 4095),
+        ("enabled", 4096),
+        ("cco_ag", 8191),
+        ("cco_ag", 8192),
+        ("disabled", 8192),
+        ("declined", 8192),
+        ("ag_error", 8192),
+        ("gate_error", 8192),
+        ("packed_error", 4096),
+        ("cco_packed_error", 8192),
+        ("rs_error", 4096),
     ],
 )
-def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
+def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode, num_tokens):
     group, side_stream, current = eager_hip
-    use_cco = mode in ("cco_ag", "cco_packed_error")
+    use_cco = mode in ("cco_ag", "ag_error", "gate_error", "cco_packed_error")
     packed_error = mode in ("packed_error", "cco_packed_error")
-    num_tokens = T - 1  # One gathered row is padding.
+    use_1hop = use_cco and num_tokens >= 8192
+    rows = (num_tokens + WORLD_SIZE - 1) // WORLD_SIZE
+    padded_rows = rows * WORLD_SIZE
     monkeypatch.setenv("SGLANG_AMD_SDMA_OVERLAP", str(int(mode != "disabled")))
     monkeypatch.setattr(moe, "_use_sdma_overlap", overlap.sdma_overlap_enabled())
     monkeypatch.setattr(moe, "_eager_side_stream", lambda: side_stream)
@@ -688,6 +785,24 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
             f"{name}_wait"
         )
 
+    normed_view = None
+    if use_1hop:
+        cco_1hop = overlap.CcoSdmaOneHopAllGather.try_create.return_value = Mock()
+
+        def normed_post(source, *, stream):
+            nonlocal normed_view
+            assert stream is side_stream
+            events.append("onehop_post")
+            normed_view = source.repeat(WORLD_SIZE, 1)
+            return normed_view
+
+        def release_credit(stream):
+            assert stream is active is current
+            events.append("onehop_release")
+
+        cco_1hop.post_sdma.side_effect = normed_post
+        cco_1hop.release_credit.side_effect = release_credit
+
     if use_cco:
         cco_ag = overlap.CcoSdmaAllGather.try_create.return_value = Mock()
         cco_rs = overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
@@ -717,16 +832,19 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
         cco_rs.post_sdma.side_effect = rs_post
         cco_rs.wait_and_reduce.side_effect = rs_wait
 
+    start_1hop = Mock(wraps=overlap.try_start_sdma_all_gather_1hop)
     starts = [Mock(wraps=_start(rs)) for rs in (False, True)]
     if mode == "declined":
         for start in starts:
             start.return_value = None
+        start_1hop.return_value = (None, None)
+    monkeypatch.setattr(moe, "try_start_sdma_all_gather_1hop", start_1hop)
     monkeypatch.setattr(moe, "try_start_sdma_all_gather", starts[0])
     monkeypatch.setattr(moe, "try_start_sdma_reduce_scatter", starts[1])
 
     layer = moe.KimiK3MoEHipMixin()
     layer._row_front_on = True
-    layer._a8w4_moe_min_tokens, layer._a8w4_moe_max_tokens = 1, T
+    layer._a8w4_moe_min_tokens, layer._a8w4_moe_max_tokens = 1, padded_rows
     layer.tp_size, layer.moe_hidden_size = WORLD_SIZE, H
     layer._front_sizes = (1, 1, H)
     layer._front_w = torch.empty(sum(layer._front_sizes), H)
@@ -743,7 +861,11 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
         assert active is current
         if weight is gate.weight:
             events.append("shared_gate")
-            assert inputs.shape[0] == T
+            assert inputs.shape[0] == padded_rows
+            if use_1hop:
+                assert inputs is normed_view
+            if mode == "gate_error":
+                raise ValueError("compute failed")
             return inputs.to(out_dtype)
         if weight is down.weight:
             events.append("shared_down")
@@ -778,13 +900,13 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     )
     layer._run_a8w4 = routed
     layer._row_tail = Mock(return_value=object())
-    _, normed = _tensors(False)
+    _, normed = _tensors(False, rows=rows)
 
     def run():
         assert layer.shard_front(normed, num_tokens)
         events.append("shard_front_return")
         assert (
-            layer._forward_row_front(torch.zeros(ROWS_PER_RANK, H), num_tokens)
+            layer._forward_row_front(torch.zeros(rows, H), num_tokens)
             is layer._row_tail.return_value
         )
 
@@ -804,43 +926,40 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
         fake_mori.ccl.AllgatherSdma.assert_not_called()
 
     assert layer._row_front_out is None
-    assert starts[0].call_count == (0 if mode == "disabled" else 1 + (mode != "ag_error"))
-    assert starts[1].call_count == int(mode not in ("disabled", "ag_error") and not packed_error)
-    shared_compute = ["shard_front_return", "normed_wait", "shared_gate", "shared_down"]
-    if mode in ("disabled", "declined"):
-        assert events == [
-            "tp_ag",
-            "front_compute",
-            "normed_record",
-            "tp_ag",
-            *shared_compute,
-            "join_stream",
-            "tp_rs",
-            "routed_compute",
-            "tp_rs",
-            "join_stream",
-        ]
-    elif mode == "ag_error":
-        assert events == ["ag_start", "front_compute", "ag_wait", "join_stream"]
-    else:
-        packed = [
-            "ag_start",
-            "front_compute",
-            "ag_wait",
-            "normed_record",
-            "ag_start",
-            *shared_compute,
-            "ag_wait",
-            "join_stream",
-        ]
-        if packed_error:
-            # The shared GEMM raised before finish; only abort can drain the gather.
-            assert events == packed
+    assert start_1hop.call_count == int(mode != "disabled" and num_tokens >= 8192)
+    assert starts[0].call_count == int(
+        mode not in ("disabled", "ag_error") and num_tokens >= 4096
+    )
+    assert starts[1].call_count == int(
+        mode not in ("disabled", "ag_error", "gate_error") and not packed_error
+    )
+
+    front = ["onehop_post" if use_1hop else "tp_ag", "front_compute"]
+    if mode == "ag_error":
+        assert events == front + ["join_stream", "onehop_release"]
+        return
+    packed_uses_sdma = mode not in ("disabled", "declined") and num_tokens >= 4096
+    shared = ["shard_front_return", "normed_wait", "shared_gate"]
+    if use_1hop:
+        shared.append("onehop_release")
+    if mode != "gate_error":
+        shared.append("shared_down")
+    expected = front + [
+        "normed_record",
+        "ag_start" if packed_uses_sdma else "tp_ag",
+        *shared,
+        *(["ag_wait"] if packed_uses_sdma else []),
+        "join_stream",
+    ]
+    if mode != "gate_error" and not packed_error:
+        if mode in ("disabled", "declined"):
+            expected += ["tp_rs", "routed_compute"]
         else:
-            routed_events = ["rs_start", "routed_compute", "rs_wait"]
-            assert events == packed + routed_events + (
-                ["join_stream"] if mode == "rs_error" else ["tp_rs", "join_stream"]
-            )
+            expected += ["rs_start", "routed_compute", "rs_wait"]
+        if mode != "rs_error":
+            expected.append("tp_rs")
+        expected.append("join_stream")
+    assert events == expected
 
 
 @pytest.mark.parametrize("num_chunks", [2, 4])

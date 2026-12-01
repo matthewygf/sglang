@@ -19,6 +19,7 @@ import torch
 
 from sglang.srt.distributed.device_communicators.mori_ccosdma_ag import (
     CcoSdmaAllGather,
+    CcoSdmaOneHopAllGather,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -225,7 +226,79 @@ def test_enqueue_protocol_and_validation(monkeypatch, record_override, single_st
     module.wait_and_copy.assert_called_with(1, 2, 384, 416, *copy_tail)
 
 
-def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
+def test_onehop_posts_into_two_dense_slots_and_releases_after_read(monkeypatch):
+    rank, capacity = 2, 64
+    device = torch.device(f"cuda:{rank}")
+    side = Mock(device=device, cuda_stream=123)
+    compute = Mock(device=device, cuda_stream=456)
+    another_compute = Mock(device=device, cuda_stream=789)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: rank)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    calls = Mock()
+    comm = calls.comm
+    comm.is_valid = True
+    module = calls.module
+    buf = torch.empty(2 * WORLD * capacity, dtype=torch.uint8)
+    views = buf.chunk(2)
+    ag = CcoSdmaOneHopAllGather(
+        comm, 1, 2, 3, module, capacity, side, buf.data_ptr(), views
+    )
+    source = Mock(device=device, shape=(2, 8), ndim=2, dtype=torch.bfloat16, nbytes=32)
+    source.data_ptr.return_value = 384
+    source.is_contiguous.return_value = True
+    with pytest.raises(RuntimeError, match="no one-hop"):
+        ag.release_credit(compute)
+    source.data_ptr.return_value = 392
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        ag.post_sdma(source, side)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="eager-only"):
+        ag.post_sdma(source, side)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    source.data_ptr.return_value = 384
+    for epoch, (rows, stream) in enumerate(
+        [(2, compute), (1, compute), (4, another_compute), (3, another_compute)], 1
+    ):
+        source.shape = (rows, 8)
+        source.nbytes = rows * 16
+        view = ag.post_sdma(source, side)
+        ptr = views[epoch & 1].data_ptr()
+        assert (view.data_ptr(), view.shape, view.dtype) == (
+            ptr,
+            (WORLD * rows, 8),
+            source.dtype,
+        )
+        module.onehop_post_and_self_copy_and_wait.assert_called_with(
+            1, 2, 3, 384, ptr + rank * source.nbytes, capacity, source.nbytes, 123
+        )
+        with pytest.raises(RuntimeError, match="unreleased"):
+            ag.post_sdma(source, side)
+        with pytest.raises(RuntimeError, match="unreleased"):
+            ag.close()
+        assert module.onehop_release_credit.call_count == epoch - 1
+        ag.release_credit(stream)
+        module.onehop_release_credit.assert_called_with(1, 3, stream.cuda_stream)
+    source.record_stream.assert_called_with(side)
+    another_compute.wait_stream.assert_called_once_with(compute)
+    compute.wait_stream.assert_not_called()
+    ag.close()
+    ag.close()
+    side.synchronize.assert_called_once_with()
+    another_compute.synchronize.assert_called_once_with()
+    comm.destroy.assert_called_once_with()
+    module.ext_vmm_free.assert_called_once_with(buf.data_ptr(), buf.numel())
+    assert [call[0] for call in calls.mock_calls[-2:]] == [
+        "comm.destroy",
+        "module.ext_vmm_free",
+    ]
+
+
+@pytest.mark.parametrize(
+    "onehop,failure",
+    [(False, "disconnected"), (True, "disconnected"), (True, "view"), (True, None)],
+)
+def test_collective_setup_and_cleanup(monkeypatch, caplog, onehop, failure):
     rank_state = local()
     barrier = Barrier(WORLD, timeout=5)
     gathered = [None] * WORLD
@@ -246,7 +319,7 @@ def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
 
         def item():
             streams[rank].synchronize.assert_called_once_with()
-            return int(rank != 3)
+            return int(failure != "disconnected" or rank != 3)
 
         return SimpleNamespace(data_ptr=lambda: rank + 1, item=item)
 
@@ -254,6 +327,7 @@ def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
         comm.create_dev_comm.return_value = SimpleNamespace(
             ptr=rank + 1, lsa_size=WORLD, lsa_rank=rank, _dev_comm=Mock()
         )
+
     def init(size, rank, uid, *, per_rank_vmm):
         assert (size, uid, per_rank_vmm) == (WORLD, b"uid", 4 << 30)
         return comms[rank]
@@ -261,7 +335,9 @@ def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
     cco = SimpleNamespace(
         CCODevCommRequirements=SimpleNamespace,
         GDA_CONNECTION_NONE=0,
-        Communicator=SimpleNamespace(init=init, get_unique_id=lambda: b"uid"),
+        Communicator=SimpleNamespace(
+            init=init, get_unique_id=lambda: b"uid", register_external_window=object()
+        ),
     )
     monkeypatch.setitem(sys.modules, "mori", SimpleNamespace(cco=cco))
     monkeypatch.setenv("MORI_ENABLE_SDMA", "1")
@@ -275,29 +351,74 @@ def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(f"{CcoSdmaAllGather.__module__}._load_module", lambda: module)
 
+    data_size = 2 * WORLD * 64
+
+    def vmm_alloc(size):
+        assert size == data_size
+        return 0x10000 * (rank_state.rank + 1)
+
+    def as_view(ptr, size, device):
+        assert (ptr - 0x10000 * (device.index + 1), size) in (
+            (0, data_size // 2),
+            (data_size // 2, data_size // 2),
+        )
+        if failure == "view" and device.index == 3:
+            raise RuntimeError("test view failure")
+        return Mock()
+
+    module.ext_vmm_alloc.side_effect = vmm_alloc
+    monkeypatch.setattr(f"{CcoSdmaAllGather.__module__}._as_uint8_view", as_view)
+
     def create(rank):
         rank_state.rank = rank
-        return CcoSdmaAllGather.try_create(
-            SimpleNamespace(
-                world_size=WORLD,
-                cpu_group=group,
-                rank_in_group=rank,
-                device=streams[rank].device,
-            ),
-            max_shard_bytes=64,
-            post_stream=streams[rank],
+        group_info = SimpleNamespace(
+            world_size=WORLD,
+            cpu_group=group,
+            rank_in_group=rank,
+            device=streams[rank].device,
         )
+        if onehop:
+            return CcoSdmaOneHopAllGather.try_create(group_info, 64, streams[rank])
+        return CcoSdmaAllGather.try_create(group_info, 64, streams[rank])
 
     with ThreadPoolExecutor(max_workers=WORLD) as pool:
-        assert list(pool.map(create, range(WORLD))) == [None] * WORLD
-    assert module.init.call_count == WORLD
-    for comm in comms:
+        handles = list(pool.map(create, range(WORLD)))
+    if failure is not None:
+        assert handles == [None] * WORLD
+    else:
+        assert all(isinstance(handle, CcoSdmaOneHopAllGather) for handle in handles)
+        for handle in handles:
+            handle.close()
+    assert module.init.call_count == (0 if onehop else WORLD)
+    assert module.onehop_init.call_count == (
+        WORLD if onehop and failure != "view" else 0
+    )
+    for rank, comm in enumerate(comms):
         comm.destroy.assert_called_once_with()
+        ptr = 0x10000 * (rank + 1)
+        if onehop:
+            comm.alloc_mem.assert_called_once_with(4096)
+            module.ext_vmm_free.assert_any_call(ptr, data_size)
+        if failure == "view":
+            comm.register_window.assert_not_called()
+            comm.register_external_window.assert_not_called()
+            comm.create_dev_comm.assert_not_called()
+            continue
+        if onehop:
+            comm.register_window.assert_called_once_with(
+                comm.alloc_mem.return_value.ptr, 4096
+            )
+            comm.register_external_window.assert_called_once_with(ptr, data_size)
         assert comm.create_dev_comm.call_args.args[0].sdma_queue_count == 2
         module.has_queues.assert_any_call(
             comm.create_dev_comm.return_value._dev_comm.host_ptr, 2
         )
-    assert caplog.text.count("disconnected CCO SDMA peer pair") == WORLD
+    if onehop:
+        assert module.ext_vmm_free.call_count == WORLD
+    if failure == "disconnected":
+        assert caplog.text.count("disconnected CCO SDMA peer pair") == WORLD
+    elif failure == "view":
+        assert caplog.text.count("test view failure") == WORLD
 
 
 @pytest.mark.parametrize("revision", ["checkout", "f39fa765"])
@@ -310,13 +431,14 @@ def test_hip_source(revision, tmp_path):
     if revision != "checkout":
         if not (mori / ".git").exists():
             pytest.skip("UNVERIFIED: pinned MORI git object not available")
-        source = subprocess.check_output(
-            ["git", "-C", str(mori), "show", f"{revision}:include/mori/cco/cco.hpp"]
-        )
         include = tmp_path / "include"
-        pinned = include / "mori/cco/cco.hpp"
-        pinned.parent.mkdir(parents=True)
-        pinned.write_bytes(source)
+        for header in ("mori/cco/cco.hpp", "mori/utils/hip_compat.hpp"):
+            source = subprocess.check_output(
+                ["git", "-C", str(mori), "show", f"{revision}:include/{header}"]
+            )
+            pinned = include / header
+            pinned.parent.mkdir(parents=True)
+            pinned.write_bytes(source)
     hipcc = os.getenv("HIPCC") or shutil.which("hipcc")
     if hipcc is None:
         pytest.skip("UNVERIFIED: HIP syntax check requires hipcc")
@@ -338,6 +460,11 @@ def test_hip_source(revision, tmp_path):
                 "init",
                 "post_sdma",
                 "wait_and_copy",
+                "onehop_init",
+                "onehop_post_and_self_copy_and_wait",
+                "onehop_release_credit",
+                "ext_vmm_alloc",
+                "ext_vmm_free",
             )
         )
         + "}\n"
