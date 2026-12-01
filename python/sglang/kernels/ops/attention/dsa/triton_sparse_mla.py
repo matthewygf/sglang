@@ -227,19 +227,21 @@ def _load_kv_group(
         else:
             low = _mxfp4_code_bf16_software(packed & 15, encoded_scale)
             high = _mxfp4_code_bf16_software(packed >> 4, encoded_scale)
-        return tl.interleave(low, high)
-    g = tl.arange(0, GW)
-    kv = tl.load(
-        kv_base + (GROUP * GW + g)[None, :],
-        mask=valid[:, None],
-        other=0.0,
-        cache_modifier=CACHE_MOD,
-    )
-    if KV_SCALED:
-        scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32)) + GROUP
-        scale = tl.load(scale_ptr, mask=valid[:, None], other=0.0)
-        kv = kv.to(tl.float32) * scale
-    return kv
+        result = tl.interleave(low, high)
+    else:
+        g = tl.arange(0, GW)
+        result = tl.load(
+            kv_base + (GROUP * GW + g)[None, :],
+            mask=valid[:, None],
+            other=0.0,
+            cache_modifier=CACHE_MOD,
+        )
+        if KV_SCALED:
+            scale_ptr = (kv_base + D_V).to(tl.pointer_type(tl.float32)) + GROUP
+            scale = tl.load(scale_ptr, mask=valid[:, None], other=0.0)
+            result = result.to(tl.float32) * scale
+    # One return lets Triton specialize the result dtype for each KV format.
+    return result
 
 
 @triton.jit
