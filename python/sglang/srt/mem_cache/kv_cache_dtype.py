@@ -52,8 +52,11 @@ def configure_kv_cache_dtype(
 
     ``model_config`` is the runner's own model, which decides whether a draft
     can keep an INT8 target's packed DSA record."""
-    if is_draft_worker and speculative_draft_kv_cache_dtype is not None:
-        server_args_kv_cache_dtype = speculative_draft_kv_cache_dtype
+    if is_draft_worker:
+        if speculative_draft_kv_cache_dtype is not None:
+            server_args_kv_cache_dtype = speculative_draft_kv_cache_dtype
+        elif server_args_kv_cache_dtype == "mxfp4":
+            server_args_kv_cache_dtype = "auto"
     kv_cache_dtype_str = server_args_kv_cache_dtype
     if server_args_kv_cache_dtype == "auto":
         kv_cache_quant_algo = getattr(quant_config, "kv_cache_quant_algo", None)

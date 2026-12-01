@@ -443,7 +443,9 @@ def test_mxfp4_dspark_admits_only_non_mxfp4_draft_pools(final, draft_dtype):
         page_size=64,
     )
     if draft_dtype == "mxfp4":
-        with pytest.raises(ValueError, match="does not support speculative draft pools"):
+        with pytest.raises(
+            ValueError, match="does not support speculative draft pools"
+        ):
             validate_mxfp4_args(cfg, is_hip=True, final=final)
     else:
         validate_mxfp4_args(cfg, is_hip=True, final=final)
@@ -603,6 +605,31 @@ def test_dflash_dtype_selection_keeps_the_rocm_target_only_guard(
     else:
         storage = torch.uint8 if expected == "mxfp4" else torch.bfloat16
         assert dtypes.configure_kv_cache_dtype(**kwargs) == (expected, storage)
+
+
+@pytest.mark.parametrize("is_draft_worker", [False, True], ids=["target", "draft"])
+def test_dspark_default_draft_kv_dtype_does_not_inherit_mxfp4(
+    monkeypatch, is_draft_worker
+):
+    import torch
+
+    from sglang.srt.mem_cache import kv_cache_dtype as dtypes
+
+    monkeypatch.setattr(dtypes, "_is_hip", True)
+    model_dtype = torch.bfloat16
+    expected = ("auto", model_dtype) if is_draft_worker else ("mxfp4", torch.uint8)
+    assert (
+        dtypes.configure_kv_cache_dtype(
+            server_args_kv_cache_dtype="mxfp4",
+            quant_config=None,
+            model_dtype=model_dtype,
+            is_draft_worker=is_draft_worker,
+            is_dflash=False,
+            speculative_draft_attention_backend="triton",
+            speculative_draft_kv_cache_dtype=None,
+        )
+        == expected
+    )
 
 
 if __name__ == "__main__":
