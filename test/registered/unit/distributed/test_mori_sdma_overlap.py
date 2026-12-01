@@ -603,10 +603,23 @@ def test_collective_error_taints_group(eager_hip, fake_mori, kind, failure):
 
 
 @pytest.mark.parametrize(
-    "mode", ["enabled", "cco_ag", "disabled", "declined", "ag_error", "rs_error"]
+    "mode",
+    [
+        "enabled",
+        "cco_ag",
+        "disabled",
+        "declined",
+        "ag_error",
+        "packed_error",
+        "cco_packed_error",
+        "rs_error",
+    ],
 )
 def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     group, side_stream, current = eager_hip
+    use_cco = mode in ("cco_ag", "cco_packed_error")
+    packed_error = mode in ("packed_error", "cco_packed_error")
+    num_tokens = T - 1  # One gathered row is padding.
     monkeypatch.setenv("SGLANG_AMD_SDMA_OVERLAP", str(int(mode != "disabled")))
     monkeypatch.setattr(moe, "_use_sdma_overlap", overlap.sdma_overlap_enabled())
     monkeypatch.setattr(moe, "_eager_side_stream", lambda: side_stream)
@@ -629,6 +642,24 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     def side_event(event):
         assert active is side_stream
         events.append(event)
+
+    normed_ready = object()
+
+    def record_event():
+        events.append("normed_record")
+        return normed_ready
+
+    def wait_event(event):
+        assert active is current and event is normed_ready
+        events.append("normed_wait")
+
+    def join_stream(stream):
+        assert active is current and stream is side_stream
+        events.append("join_stream")
+
+    side_stream.record_event = record_event
+    current.wait_event = wait_event
+    current.wait_stream.side_effect = join_stream
 
     def tp_ag(output, source):
         side_event("tp_ag")
@@ -657,7 +688,7 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
             f"{name}_wait"
         )
 
-    if mode == "cco_ag":
+    if use_cco:
         cco_ag = overlap.CcoSdmaAllGather.try_create.return_value = Mock()
         cco_rs = overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
         ag_source = None
@@ -710,7 +741,14 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
 
     def gemm(inputs, weight, *, out_dtype=torch.bfloat16):
         assert active is current
-        if weight is gate.weight or weight is down.weight:
+        if weight is gate.weight:
+            events.append("shared_gate")
+            assert inputs.shape[0] == T
+            return inputs.to(out_dtype)
+        if weight is down.weight:
+            events.append("shared_down")
+            if packed_error:
+                raise ValueError("compute failed")
             return inputs.to(out_dtype)
         events.append("front_compute")
         if mode == "ag_error":
@@ -719,13 +757,16 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
 
     def routed(inputs, ids, weights, output, *, a_mx):
         assert active is current
+        assert inputs.shape[0] == ids.shape[0] == weights.shape[0] == num_tokens
+        assert all(t.shape[0] == num_tokens for t in a_mx)
         events.append("routed_compute")
         if mode == "rs_error":
             raise ValueError("compute failed")
         output.zero_()
 
     def quant(inputs):
-        return torch.zeros((2, inputs.shape[0], 2), dtype=torch.uint8)
+        # The packed shard (8 quant bytes + 8 top-k bytes per row) is CCO-aligned.
+        return torch.zeros((2, inputs.shape[0], 4), dtype=torch.uint8)
 
     monkeypatch.setitem(
         sys.modules, "sglang.srt.models.kimi_k3", SimpleNamespace(_k3_bf16_gemm=gemm)
@@ -740,49 +781,66 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     _, normed = _tensors(False)
 
     def run():
-        assert layer.shard_front(normed, T)
+        assert layer.shard_front(normed, num_tokens)
+        events.append("shard_front_return")
         assert (
-            layer._forward_row_front(torch.zeros(T, H)) is layer._row_tail.return_value
+            layer._forward_row_front(torch.zeros(ROWS_PER_RANK, H), num_tokens)
+            is layer._row_tail.return_value
         )
 
     if mode.endswith("_error"):
         with pytest.raises(ValueError, match="compute failed"):
             run()
-        state = overlap._state
-        assert state.ag.pending is state.a2a.pending is None
-        assert state.tainted
+        assert not overlap._state.has_pending()
+        assert overlap._state.tainted
     else:
         run()
-        assert current.wait_stream.call_count == 2
         if mode in ("enabled", "cco_ag"):
-            state = overlap._state
-            assert not state.has_pending()
-            assert not state.tainted
-        if mode == "cco_ag":
-            assert state.cco_ag.op is cco_ag
-            torch.Tensor.record_stream.assert_not_called()
-            fake_mori.ccl.AllgatherSdma.assert_not_called()
+            assert not overlap._state.has_pending()
+            assert not overlap._state.tainted
+    if use_cco:
+        assert overlap._state.cco_ag.op is cco_ag
+        torch.Tensor.record_stream.assert_not_called()
+        fake_mori.ccl.AllgatherSdma.assert_not_called()
 
-    assert [start.call_count for start in starts] == (
-        [0, 0] if mode == "disabled" else [1, int(mode != "ag_error")]
-    )
-    front = ["ag_start", "front_compute", "ag_wait"]
-    routed_events = ["rs_start", "routed_compute", "rs_wait"]
+    assert layer._row_front_out is None
+    assert starts[0].call_count == (0 if mode == "disabled" else 1 + (mode != "ag_error"))
+    assert starts[1].call_count == int(mode not in ("disabled", "ag_error") and not packed_error)
+    shared_compute = ["shard_front_return", "normed_wait", "shared_gate", "shared_down"]
     if mode in ("disabled", "declined"):
         assert events == [
             "tp_ag",
             "front_compute",
+            "normed_record",
             "tp_ag",
+            *shared_compute,
+            "join_stream",
             "tp_rs",
             "routed_compute",
             "tp_rs",
+            "join_stream",
         ]
     elif mode == "ag_error":
-        assert events == front
+        assert events == ["ag_start", "front_compute", "ag_wait", "join_stream"]
     else:
-        assert events == front + ["tp_ag"] + routed_events + (
-            ["tp_rs"] if mode in ("enabled", "cco_ag") else []
-        )
+        packed = [
+            "ag_start",
+            "front_compute",
+            "ag_wait",
+            "normed_record",
+            "ag_start",
+            *shared_compute,
+            "ag_wait",
+            "join_stream",
+        ]
+        if packed_error:
+            # The shared GEMM raised before finish; only abort can drain the gather.
+            assert events == packed
+        else:
+            routed_events = ["rs_start", "routed_compute", "rs_wait"]
+            assert events == packed + routed_events + (
+                ["join_stream"] if mode == "rs_error" else ["tp_rs", "join_stream"]
+            )
 
 
 @pytest.mark.parametrize("num_chunks", [2, 4])

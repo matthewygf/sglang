@@ -471,49 +471,88 @@ class KimiK3MoEHipMixin:
         finally:
             if sdma_ag is not None:
                 sdma_ag.abort()
-        # behind the normed gather on the side stream
-        _run_on_side_stream(
-            side_stream,
-            lambda: tp_group.all_gather_into_tensor(
-                packed_all.view(torch.bfloat16), packed.view(torch.bfloat16)
-            ),
-        )
-        if side_stream is not None:
-            torch.cuda.current_stream().wait_stream(side_stream)
-        a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
-        topk_all = topk_all.contiguous().view(torch.float32)
-        self._row_front_out = (
-            (a_all.contiguous(), scale_all.contiguous()),
-            topk_all[:, :top_k].contiguous().view(torch.int32),
-            topk_all[:, top_k:].contiguous(),
-            normed,
-            normed_all,
-        )
+        # Shared experts only need the normed gather, not the packed gather.
+        normed_ready = side_stream.record_event() if side_stream is not None else None
+        packed_ag = None
+        try:
+            if _use_sdma_overlap and side_stream is not None:
+                packed_ag = try_start_sdma_all_gather(
+                    packed_all.view(torch.bfloat16),
+                    packed.view(torch.bfloat16),
+                    tp_group,
+                    side_stream,
+                )
+            if packed_ag is None:
+                _run_on_side_stream(
+                    side_stream,
+                    lambda: tp_group.all_gather_into_tensor(
+                        packed_all.view(torch.bfloat16), packed.view(torch.bfloat16)
+                    ),
+                )
+            # Keep packed alive through the side-stream join (CCO does not record it).
+            self._row_front_out = (
+                packed,
+                packed_all,
+                widths,
+                top_k,
+                packed_ag,
+                normed_ready,
+                normed,
+                normed_all,
+            )
+        except BaseException:
+            if packed_ag is not None:
+                packed_ag.abort()
+            raise
         return True
 
-    def _forward_row_front(self, prefix_sum: torch.Tensor) -> torch.Tensor:
-        """The routed experts on what shard_front gathered and the latent
-        reduce-scatter (on the side stream in eager batches), then the row-sharded
-        tail. The shared experts run TP-sharded on every gathered row first, their
-        reduce-scatter on the side stream under the routed experts."""
+    def _forward_row_front(
+        self, prefix_sum: torch.Tensor, num_tokens: int
+    ) -> torch.Tensor:
+        """Run the shared experts under the packed gather, the routed experts
+        under the shared reduce-scatter, then the latent reduce-scatter and the
+        row-sharded tail."""
         from sglang.srt.models.kimi_k3 import _k3_bf16_gemm
 
-        a_mx, topk_ids, topk_weights, normed, normed_all = self._row_front_out
-        self._row_front_out = None
-        num_tokens = a_mx[0].shape[0]
-        rows = normed.shape[0]
-        tp_group = get_parallel().tp_group
-        side_stream = _eager_side_stream()
-        # fp32 gate_up into the SiTU, as the fused front feeds it
-        gate_up = _k3_bf16_gemm(
+        (
+            packed,
+            packed_all,
+            widths,
+            top_k,
+            packed_ag,
+            normed_ready,
+            normed,
             normed_all,
-            self.shared_experts.gate_up_proj.weight,
-            out_dtype=torch.float32,
-        )
-        shared_rows = _k3_bf16_gemm(
-            self.shared_experts.act_fn(gate_up),
-            self.shared_experts.down_proj.weight,
-        )
+        ) = self._row_front_out
+        self._row_front_out = None
+        try:
+            rows = normed.shape[0]
+            tp_group = get_parallel().tp_group
+            side_stream = _eager_side_stream()
+            if normed_ready is not None:
+                torch.cuda.current_stream().wait_event(normed_ready)
+            # fp32 gate_up into the SiTU, as the fused front feeds it
+            gate_up = _k3_bf16_gemm(
+                normed_all,
+                self.shared_experts.gate_up_proj.weight,
+                out_dtype=torch.float32,
+            )
+            shared_rows = _k3_bf16_gemm(
+                self.shared_experts.act_fn(gate_up),
+                self.shared_experts.down_proj.weight,
+            )
+            if packed_ag is not None:
+                packed_ag.finish()
+            if side_stream is not None:
+                torch.cuda.current_stream().wait_stream(side_stream)
+        finally:
+            if packed_ag is not None:
+                packed_ag.abort()
+        a_all, scale_all, topk_all = packed_all[:num_tokens].split(widths, dim=-1)
+        topk_all = topk_all.contiguous().view(torch.float32)
+        a_mx = (a_all.contiguous(), scale_all.contiguous())
+        topk_ids = topk_all[:, :top_k].contiguous().view(torch.int32)
+        topk_weights = topk_all[:, top_k:].contiguous()
         shared = shared_rows.new_empty(rows, shared_rows.shape[1])
         sdma_rs = None
         try:

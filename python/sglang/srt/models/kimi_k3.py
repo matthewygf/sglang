@@ -1964,7 +1964,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         if _is_gfx95 and self._row_front_out is not None:
             # the FFN read already ran the front on this rank's rows (shard_front)
-            return self._forward_row_front(prefix_sum)
+            return self._forward_row_front(prefix_sum, num_tokens)
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
