@@ -1,5 +1,6 @@
 """Launch policy for native MXFP4 device radix, page size, and HiCache L2."""
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -140,6 +141,7 @@ def test_native_page_size_resolution(
         device="cuda",
         kv_cache_dtype="mxfp4",
         page_size=requested_page,
+        enable_amd_monokernel=expected_page == 64,
         boundary_reduction="rs+rsv",
         attention_backend="dsa",
         dsa_prefill_backend="triton",
@@ -155,6 +157,19 @@ def test_native_page_size_resolution(
         else:
             args.resolve_once()
             assert resolution_result(args, "page_size") == expected_page
+            assert resolution_result(args, "enable_amd_monokernel") is False
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_native_page64_without_dflash_disables_amd_monokernel(caplog, final):
+    cfg = config(page_size=64, enable_amd_monokernel=True)
+    validate_mxfp4_args(cfg, is_hip=True, native_page64=True, final=final)
+    assert cfg.enable_amd_monokernel is False
+    assert (
+        "sglang.srt.mem_cache.mxfp4_validation",
+        logging.WARNING,
+        "MXFP4 page 64 without DFLASH: disabling --enable-amd-monokernel.",
+    ) in caplog.record_tuples
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -250,7 +265,10 @@ def test_native_page64_dflash_radix_overlap(
             with pytest.raises(ValueError, match="MXFP4 DFLASH requires no radix cache"):
                 validate_mxfp4_args(cfg, **kwargs)
         else:
+            cfg.speculative_draft_load_format = "dummy"
             validate_mxfp4_args(cfg, **kwargs)
+            assert cfg.speculative_draft_load_format == "dummy"
+            assert cfg.enable_amd_monokernel is True
 
 
 @pytest.mark.parametrize(
@@ -437,9 +455,11 @@ def test_native_qualification_cli():
         "--model-path /models/kimi-k31 --kv-cache-dtype mxfp4 --page-size 64 "
         "--enable-hierarchical-cache --enable-metrics --max-mamba-cache-size 32 "
         "--speculative-accept-threshold-single=1.0 "
-        "--speculative-accept-threshold-acc=1.0".split()
+        "--speculative-accept-threshold-acc=1.0 "
+        "--speculative-draft-load-format dummy".split()
     )
     validate_mxfp4_args(args, is_hip=True, native_page64=True)
+    assert args.speculative_draft_load_format == "dummy"
     assert args.kv_cache_dtype == "mxfp4"
     assert args.page_size == 64 and args.max_mamba_cache_size == 32
     assert args.enable_hierarchical_cache and args.enable_metrics

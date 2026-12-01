@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure launch guards for the native Kimi-K3.1 packed latent KV cache."""
+"""Launch policy for the native Kimi-K3.1 packed latent KV cache."""
 
+import logging
+
+logger = logging.getLogger(__name__)
 
 MXFP4_DFLASH_BATCH64_BUCKETS = (1, 2, 4, 8, 16, 32, 64)
 
@@ -83,6 +86,8 @@ def validate_mxfp4_args(
 
         defaults = Spec()
         for name in Spec.__struct_fields__:
+            if name == "speculative_draft_load_format":
+                continue  # The draft weight loader owns format validation.
             if dflash and name in (
                 "speculative_algorithm",
                 "speculative_draft_model_path",
@@ -111,7 +116,16 @@ def validate_mxfp4_args(
         )
     # DFLASH already passed its narrow scope checks above; plugin validation is separate.
     if native_page64 and cfg.enable_amd_monokernel and not dflash:
-        raise ValueError("MXFP4 page 64 does not support --enable-amd-monokernel.")
+        from sglang.srt.arg_groups.model_override_base import ResolvingConfig, record_of
+        from sglang.srt.arg_groups.overrides import declare_resolution
+
+        logger.warning("MXFP4 page 64 without DFLASH: disabling --enable-amd-monokernel.")
+        # The pipeline validates both the frozen input record and its live view.
+        if isinstance(cfg, ResolvingConfig) or getattr(cfg, "_input_frozen", False):
+            args = record_of(cfg) if isinstance(cfg, ResolvingConfig) else cfg
+            declare_resolution(args, "validate_mxfp4_args", enable_amd_monokernel=False)
+        else:
+            cfg.enable_amd_monokernel = False
     if final and cfg.enable_hierarchical_cache:
         io_layout = (cfg.hicache_io_backend, cfg.hicache_mem_layout)
         if io_layout != ("direct", "page_first_direct") and not (
