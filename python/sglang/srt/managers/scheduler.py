@@ -1221,6 +1221,19 @@ class Scheduler(
         self.init_all_attention_backends()
         self.init_all_cuda_graphs()
 
+        # Init eager-only SDMA overlap after all CUDA graphs (target + draft)
+        # have finished hipIpcGetMemHandle exports and PeerBuffer allocations.
+        if (
+            envs.SGLANG_AMD_SDMA_OVERLAP.get()
+            and get_parallel().tp_size > 1
+            and torch.version.hip is not None
+        ):
+            from sglang.srt.distributed.device_communicators.mori_sdma_overlap import (
+                maybe_init_sdma_overlap,
+            )
+
+            maybe_init_sdma_overlap(get_parallel().tp_group)
+
         model_runner = self.tp_worker.model_runner
         if model_runner.token_to_kv_pool.post_capture_active:
             kv_cache_builder.prepare_hicache_staging(

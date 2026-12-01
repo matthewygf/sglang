@@ -1116,6 +1116,10 @@ class Envs:
     SGLANG_USE_AITER_AG = EnvBool(True)
     # Kimi-K3 gfx950 prefill: the MoE front on row shards, shared experts TP-sharded
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
+    # Eager HIP TP overlap via MORI; also requires MORI_ENABLE_SDMA=1 on every rank.
+    SGLANG_AMD_SDMA_OVERLAP = EnvBool(False)
+    # >=2 chunks opts into the gfx950 K3 EXTEND o_proj/reduce-scatter pipeline.
+    SGLANG_AMD_SDMA_CHUNKED_OPROJ_CHUNKS = EnvInt(0)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
