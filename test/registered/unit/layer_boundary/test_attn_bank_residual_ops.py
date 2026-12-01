@@ -22,7 +22,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary import ops as comm_moves
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.ops import update_attn_tp_gather_output
-from sglang.srt.layers.layer_boundary.residual import attn_bank
+from sglang.srt.layers.layer_boundary.residual import attn_bank, attn_bank_hip
 from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
 from sglang.srt.layers.layer_boundary.residual.attn_bank import (
     AttnBank,
@@ -593,6 +593,119 @@ class TestAttnBankOnShards(CustomTestCase):
                 self.assertEqual([f.reads for f in fusions], [True, False])
                 self.assertTrue(fusions[0].scatters)
                 self.assertIs(fusions[1], scatter)
+
+
+class TestAttnBankReducedShardRead(CustomTestCase):
+    """The FFN read of an attention-TP shard that is already reduced (as a
+    chunked reduce-scatter leaves it) matches the read that reduce-scatters
+    the full rows itself, on every rank and with a padded last shard."""
+
+    WORLD, TOKENS = 8, 17
+
+    def read_both(self, rank, residual_layout, front_takes):
+        world, total_rows = self.WORLD, self.TOKENS
+        shard_rows = -(-total_rows // world)
+        ids = torch.arange(1, total_rows + 1)
+        contribution = torch.stack((ids, ids % 5, ids % 3, -ids), 1).bfloat16()
+        padded = torch.nn.functional.pad(
+            contribution, (0, 0, 0, shard_rows * world - total_rows)
+        )
+        residual = contribution * 2
+        start = rank * shard_rows
+        valid = max(0, min(shard_rows, total_rows - start))
+        reduced = padded[start : start + shard_rows] * 4
+        shard_residual = residual[start : start + valid]
+        previous = {"full": residual, "shard": shard_residual, "none": None}[
+            residual_layout
+        ]
+        events = []
+
+        def rs(out, source):
+            events.append("rs")
+            out.copy_(source[start : start + shard_rows] * 4)
+
+        def ag(out, source):
+            events.append("ag")
+            self.assertEqual(source.shape, reduced.shape)
+            out.copy_(source.repeat(world, 1))
+
+        def bank_forward(x, res, score, score_norm, norm, *, rows):
+            events.append("bank")
+            self.assertEqual(rows, slice(start, start + valid))
+            self.assertTrue(torch.equal(x, reduced[:valid]))
+            if previous is None:
+                self.assertIsNone(res)
+            else:
+                self.assertTrue(torch.equal(res, shard_residual))
+            head = x if res is None else x + res
+            return head * 2, head
+
+        def shard_front(normed, num_tokens):
+            events.append("front")
+            self.assertEqual(num_tokens, total_rows)
+            self.assertEqual(normed.shape, reduced.shape)
+            self.assertFalse(torch.count_nonzero(normed[valid:]))
+            return front_takes
+
+        group = SimpleNamespace(
+            world_size=world,
+            rank_in_group=rank,
+            reduce_scatter_tensor=rs,
+            all_gather_into_tensor=ag,
+        )
+        state = SimpleNamespace(
+            ffn_row_shard=attn_bank_hip.RowShardRead(
+                lambda t: t == total_rows, shard_front
+            ),
+            bank=SimpleNamespace(require=lambda: SimpleNamespace(forward=bank_forward)),
+            ffn_score_proj=None,
+            ffn_score_norm=None,
+        )
+        with patch.object(
+            attn_bank_hip,
+            "get_parallel",
+            lambda: SimpleNamespace(attn_tp_group=group),
+        ):
+            expected = attn_bank_hip.reduce_scatter_rows_and_read_ffn_input(
+                state, contribution, previous, None, None
+            )
+            scattering_events = events.copy()
+            events.clear()
+            actual = attn_bank_hip.read_reduced_rows_and_ffn_input(
+                state, reduced, previous, total_rows, None
+            )
+            with self.assertRaisesRegex(ValueError, "padded attention-TP width"):
+                attn_bank_hip.read_reduced_rows_and_ffn_input(
+                    state, reduced[:-1], previous, total_rows, None
+                )
+        # The reduced read is the scattering read minus its reduce-scatter.
+        self.assertEqual(scattering_events, ["rs"] + events)
+        self.assertEqual(
+            events,
+            (["bank"] if valid else []) + ["front"] + ([] if front_takes else ["ag"]),
+        )
+        return contribution, valid, expected, actual
+
+    def test_the_reduced_read_matches_the_scattering_read(self):
+        for residual_layout in ("full", "shard", "none"):
+            for front_takes in (False, True):
+                for rank in range(self.WORLD):
+                    with self.subTest(
+                        residual=residual_layout, front_takes=front_takes, rank=rank
+                    ):
+                        contribution, valid, expected, actual = self.read_both(
+                            rank, residual_layout, front_takes
+                        )
+                        self.assertTrue(torch.equal(actual[1], expected[1]))
+                        self.assertFalse(torch.count_nonzero(actual[1][valid:]))
+                        if front_takes:
+                            # The FFN keeps what it gathered: rows are never read.
+                            self.assertEqual(actual[0].stride(), (0, 0))
+                            self.assertEqual(expected[0].stride(), (0, 0))
+                            self.assertEqual(actual[0].shape, contribution.shape)
+                            self.assertEqual(expected[0].shape, contribution.shape)
+                        else:
+                            self.assertTrue(torch.equal(actual[0], expected[0]))
 
 
 if __name__ == "__main__":

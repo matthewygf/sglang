@@ -120,6 +120,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
@@ -189,6 +190,7 @@ if _is_gfx95:
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
+        run_chunked_o_proj_hip,
     )
 
 # (n, k) -> ((m_lo, m_hi, tactic), ...); tactic None = the ladder pick.
@@ -1967,7 +1969,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         num_tokens, hidden_size = hidden_states.shape
         if _is_gfx95 and self._row_front_out is not None:
             # the FFN read already ran the front on this rank's rows (shard_front)
-            return self._forward_row_front(prefix_sum)
+            return self._forward_row_front(prefix_sum, num_tokens)
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
@@ -2778,6 +2780,8 @@ class KimiK3DeltaAttention(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        *,
+        chunked_o_proj=None,
     ) -> torch.Tensor:
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
@@ -2789,6 +2793,10 @@ class KimiK3DeltaAttention(nn.Module):
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
+        if chunked_o_proj is not None:
+            reduced = chunked_o_proj(core_attn_out)
+            if reduced is not None:
+                return reduced
         return self.o_proj(core_attn_out)[0]
 
 
@@ -2934,6 +2942,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             )
             self._pre_o_proj_out: Optional[torch.Tensor] = None
             self._return_pre_o_proj = False
+            self._chunked_o_proj = None
             _orig_o_proj_forward = self.o_proj.forward
 
             def _gated_o_proj_forward(x, *args, **kwargs):
@@ -2973,6 +2982,10 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                         )
                     self._pre_o_proj_out = x
                     return x, None
+                if self._chunked_o_proj is not None:
+                    reduced = self._chunked_o_proj(x)
+                    if reduced is not None:
+                        return reduced, None
                 return _orig_o_proj_forward(x, *args, **kwargs)
 
             self.o_proj.forward = _gated_o_proj_forward
@@ -3030,11 +3043,38 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        *,
+        chunked_o_proj=None,
         **kwargs,
     ):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             self._fork_output_gate(hidden_states)
+        if chunked_o_proj is not None:
+            # MLA invokes the projection inside its core. The gated wrapper
+            # must hand over its input *after* gating. Ungated MLA can intercept
+            # directly, with the original projection as the exact fallback.
+            original = self.o_proj.forward
+            if self.use_output_gate:
+                self._chunked_o_proj = chunked_o_proj
+            else:
+
+                def project(x, *args, **project_kwargs):
+                    reduced = chunked_o_proj(x)
+                    if reduced is not None:
+                        return reduced, None
+                    return original(x, *args, **project_kwargs)
+
+                self.o_proj.forward = project
+            try:
+                return super().forward(
+                    positions, hidden_states, forward_batch, zero_allocator, **kwargs
+                )
+            finally:
+                if self.use_output_gate:
+                    self._chunked_o_proj = None
+                else:
+                    self.o_proj.forward = original
         return super().forward(
             positions, hidden_states, forward_batch, zero_allocator, **kwargs
         )
@@ -3387,6 +3427,7 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        **projection,
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
@@ -3406,17 +3447,19 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-        )
+        try:
+            result = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                **projection,
+            )
+        finally:
+            if qkv_latent_func is not None:
+                get_attn_tp_context().clear_attn_inputs()
         if isinstance(result, tuple):
             result = result[0]
-
-        if qkv_latent_func is not None:
-            get_attn_tp_context().clear_attn_inputs()
 
         maybe_prefetch_next_kimi_full_attention_kv(
             forward_batch, self.next_full_attention_layer_id
@@ -3436,13 +3479,40 @@ class KimiK3DecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
-        hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
-        )
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        chunked = None
+        if (
+            _is_gfx95
+            and envs.SGLANG_AMD_SDMA_OVERLAP.get()
+            and (num_chunks := envs.SGLANG_AMD_SDMA_CHUNKED_OPROJ_CHUNKS.get()) >= 2
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and hidden_states.shape[0] >= 4096
+            and getattr(self, "_row_shards", None) is not None
+            and not get_is_capture_mode()
+            and not torch.compiler.is_compiling()
+        ):
+            chunked = run_chunked_o_proj_hip(
+                self,
+                hidden_states,
+                positions,
+                forward_batch,
+                zero_allocator,
+                num_chunks,
+            )
+        if chunked is None:
+            hidden_states = self._run_self_attn(
+                hidden_states, positions, forward_batch, zero_allocator
+            )
+            reduced_read = None
+        else:
+            hidden_states, reduced_read = chunked
+        if reduced_read is None:
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if self._kda_dwdp is not None:
             self._kda_dwdp.wait_issued()
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        if reduced_read is None:
+            hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        else:
+            hidden_states = reduced_read()
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
