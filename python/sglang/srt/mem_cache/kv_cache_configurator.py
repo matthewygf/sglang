@@ -3954,7 +3954,7 @@ def calculate_mla_kv_cache_dim(
             or get_exec().kernel.dsa_decode_backend != "triton"
         ):
             raise ValueError("uint8 MLA storage requires ROCm Triton DSA with mxfp4.")
-        validate_mxfp4_model(model_config)
+        validate_mxfp4_model(model_config, dcp_size=get_parallel().attn_dcp_size)
         return 400
 
     # For non-DSA models, MLA kv cache dim is simply kv_lora_rank + qk_rope_head_dim

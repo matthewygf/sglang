@@ -1,6 +1,7 @@
-"""CPU coverage of the MXFP4 DFLASH rank-0 broadcasts and stream policy."""
+"""CPU coverage of DFLASH rank-0 broadcasts and stream policy."""
 
 import ast
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,6 +46,66 @@ def worker_methods():
         _commit_accept=commit_accept,
         _is_all_greedy=is_all_greedy,
         SIMULATE_ACC_LEN=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("block_verify", "head", "can_sample", "world_size", "broadcast", "warn"),
+    [
+        (False, "selector", True, 2, False, False),
+        (True, "selector", True, 1, False, False),
+        (True, "selector", True, 2, True, False),
+        (True, "selector", False, 2, False, True),
+        (True, "lilicorr", True, 2, True, False),
+        (True, "domino", False, 2, False, True),
+        (True, "plain", False, 2, False, True),
+    ],
+)
+def test_sampled_block_sync_selects_only_multi_rank_sampled_heads(
+    caplog, block_verify, head, can_sample, world_size, broadcast, warn
+):
+    group = SimpleNamespace(world_size=world_size)
+    (init,) = _load_functions(
+        "speculative/dflash_worker_v2.py",
+        ("_init_block_verification",),
+        cls="DFlashWorkerV2",
+        get_spec=lambda: SimpleNamespace(
+            speculative_use_block_verification=block_verify
+        ),
+        get_parallel=lambda: SimpleNamespace(tp_rank=0),
+        get_dp_tp_group=lambda: group,
+        logger=logging.getLogger(__name__),
+    )
+    worker = SimpleNamespace(
+        selector=object() if head == "selector" else None,
+        _is_domino=head == "domino",
+        _selector_sampling_enabled=can_sample,
+        _lilicorr_sampling_enabled=head == "lilicorr" and can_sample,
+        _sampled_block_tp_group=None,
+    )
+    init(worker)
+    assert worker._sampled_block_tp_group is (group if broadcast else None)
+    assert worker._block_verification is block_verify
+    assert (
+        "only differs from token-wise verification for sampled proposals" in caplog.text
+    ) is warn
+
+
+def test_generic_dflash_request_admits_sampling_and_grammar():
+    from sglang.srt.sampling.sampling_params import SamplingParams
+    from sglang.srt.speculative.dflash_utils import validate_dflash_request
+
+    req = SimpleNamespace(
+        return_hidden_states=False,
+        sampling_params=SamplingParams(
+            top_k=5, top_p=0.9, frequency_penalty=0.2, sampling_seed=123, regex="[a-z]+"
+        ),
+    )
+    assert (
+        validate_dflash_request(req, enable_overlap=True, bound_runtime=False) is None
+    )
+    assert "does not support sampling penalties" in validate_dflash_request(
+        req, enable_overlap=True, bound_runtime=True
     )
 
 

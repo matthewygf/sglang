@@ -52,15 +52,6 @@ def configure_kv_cache_dtype(
 
     ``model_config`` is the runner's own model, which decides whether a draft
     can keep an INT8 target's packed DSA record."""
-    if server_args_kv_cache_dtype == "mxfp4" and is_dflash and (
-        not _is_hip
-        or speculative_draft_kv_cache_dtype != "fp8_e4m3"
-        or (
-            speculative_draft_attention_backend != "triton"
-            and (is_draft_worker or speculative_draft_attention_backend is not None)
-        )
-    ):
-        raise ValueError("MXFP4 DFLASH requires ROCm and an FP8 E4M3 Triton draft.")
     if is_draft_worker and speculative_draft_kv_cache_dtype is not None:
         server_args_kv_cache_dtype = speculative_draft_kv_cache_dtype
     kv_cache_dtype_str = server_args_kv_cache_dtype

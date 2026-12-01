@@ -63,7 +63,6 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
-    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -640,34 +639,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_gru=prefix_gru,
                 embed_proj=embed_proj,
             )
-        self._block_verification = get_spec().speculative_use_block_verification
-        if self._block_verification and get_model().kv_cache_dtype == "mxfp4":
-            # MXFP4's launch guard already restricts DFLASH to static TP8/DCP8.
-            # Never silently run a point-mass or greedy fallback in this experiment.
-            if (
-                self._is_domino
-                or self.selector is None
-                or not self._selector_sampling_enabled
-            ):
-                raise ValueError(
-                    "Experimental MXFP4 DFLASH block verification needs a sampled DFlash2 selector."
-                )
-            self._sampled_block_tp_group = get_dp_tp_group()
-        if (
-            self._block_verification
-            and (
-                self._is_domino
-                or (self.selector is None and not self._lilicorr_sampling_enabled)
-            )
-            and get_parallel().tp_rank == 0
-        ):
-            # A greedy draft is a point mass, where token-wise verification
-            # already accepts every prefix with its target probability.
-            logger.warning(
-                "--speculative-use-block-verification has no effect for this DFLASH "
-                "draft: it proposes greedy tokens, and block verification only "
-                "differs from token-wise verification for sampled proposals."
-            )
+        self._init_block_verification()
         if get_spec().speculative_num_draft_tokens is None:
             # Should not happen (ServerArgs should have inferred it), but keep a fallback.
             self.block_size = int(draft_config.resolve_block_size(default=16))
@@ -1865,6 +1837,27 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return int(resolved_id)
 
+    def _init_block_verification(self) -> None:
+        self._block_verification = get_spec().speculative_use_block_verification
+        if not self._block_verification:
+            return
+        sampled = not self._is_domino and (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._lilicorr_sampling_enabled
+        )
+        if sampled:
+            group = get_dp_tp_group()
+            if group.world_size > 1:
+                self._sampled_block_tp_group = group
+        elif get_parallel().tp_rank == 0:
+            # A greedy draft is a point mass, where token-wise verification
+            # already accepts every prefix with its target probability.
+            logger.warning(
+                "--speculative-use-block-verification has no effect for this DFLASH "
+                "draft: it proposes greedy tokens, and block verification only "
+                "differs from token-wise verification for sampled proposals."
+            )
+
     def _propose_selector_block(
         self,
         *,
@@ -1926,7 +1919,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return tokens
         if self._selector_sample is None:
             raise RuntimeError(
-                "MXFP4 DFLASH sampled block is missing selector probabilities."
+                "DFLASH sampled block is missing proposal probabilities."
             )
         # Outside graph capture: both the replay and eager paths have produced a
         # complete draw. Sync its realized conditional q along with the tokens;

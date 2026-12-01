@@ -1,14 +1,24 @@
 """Launch policy for native MXFP4 device radix, page size, and HiCache L2."""
 
-import logging
 from types import SimpleNamespace
 
 import pytest
 
-from sglang.srt.mem_cache.mxfp4_validation import validate_mxfp4_args
+from sglang.srt.mem_cache.mxfp4_validation import (
+    validate_mxfp4_args,
+    validate_mxfp4_model,
+)
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+@pytest.fixture(autouse=True)
+def preshuffle_available(monkeypatch):
+    from sglang.srt.layers.attention.dsa import utils as dsa_utils
+
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
 
 
 def kimi_model_config():
@@ -101,9 +111,17 @@ def test_native_device_radix_is_admitted(disable_radix_cache, final):
         (1, False, None, 1),
         (64, True, 64, 64),
         (64, False, None, None),
-        (None, True, 64, None),
+        (None, True, 64, 64),
+        (None, False, 64, None),
     ],
-    ids=["default", "legacy", "opt-in", "preshuffle-disabled", "model-override"],
+    ids=[
+        "default",
+        "legacy",
+        "opt-in",
+        "preshuffle-disabled",
+        "model-override",
+        "model-override-without-preshuffle",
+    ],
 )
 def test_native_page_size_resolution(
     monkeypatch, requested_page, preshuffle, model_page, expected_page
@@ -115,14 +133,15 @@ def test_native_page_size_resolution(
     )
     from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
     from sglang.srt.layers.attention.dsa import utils as dsa_utils
-    from sglang.srt.runtime_context import override_platform
     from sglang.srt.server_args import ServerArgs
 
     monkeypatch.delenv("SGLANG_AITER_KV_CACHE_LAYOUT", raising=False)
     monkeypatch.setattr(
         dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: preshuffle
     )
-    monkeypatch.setattr(muse_spark_hook, "apply_muse_spark_env_defaults", lambda _: None)
+    monkeypatch.setattr(
+        muse_spark_hook, "apply_muse_spark_env_defaults", lambda _: None
+    )
     monkeypatch.setattr(
         cuda_graph_hook, "finalize_cuda_graph_prefill_max_context", lambda _: None
     )
@@ -150,26 +169,14 @@ def test_native_page_size_resolution(
     args._model_config = kimi_model_config()
     with override_platform(is_hip=True):
         if expected_page is None:
-            with pytest.raises(
-                ValueError, match="explicit --page-size 64 with AITER preshuffle"
-            ):
+            with pytest.raises(ValueError, match="page 64 requires AITER preshuffle"):
                 args.resolve_once()
         else:
             args.resolve_once()
             assert resolution_result(args, "page_size") == expected_page
-            assert resolution_result(args, "enable_amd_monokernel") is False
-
-
-@pytest.mark.parametrize("final", [False, True])
-def test_native_page64_without_dflash_disables_amd_monokernel(caplog, final):
-    cfg = config(page_size=64, enable_amd_monokernel=True)
-    validate_mxfp4_args(cfg, is_hip=True, native_page64=True, final=final)
-    assert cfg.enable_amd_monokernel is False
-    assert (
-        "sglang.srt.mem_cache.mxfp4_validation",
-        logging.WARNING,
-        "MXFP4 page 64 without DFLASH: disabling --enable-amd-monokernel.",
-    ) in caplog.record_tuples
+            assert resolution_result(args, "enable_amd_monokernel") is (
+                expected_page == 64
+            )
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -188,120 +195,117 @@ def test_native_hicache_l2_is_admitted(page_size, io_backend, layout, final):
         hicache_io_backend=io_backend,
         hicache_mem_layout=layout,
     )
-    validate_mxfp4_args(cfg, is_hip=True, native_page64=page_size == 64, final=final)
+    validate_mxfp4_args(cfg, is_hip=True, final=final)
 
 
-def _dflash_radix_overlap_config(monkeypatch, final, dcp_size, comm_backend, ring):
-    from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-    from sglang.srt.server_args import ServerArgs
-
-    monkeypatch.setenv("SGLANG_RAGGED_VERIFY_MODE", "static")
-    monkeypatch.setenv("SGLANG_SIMULATE_ACC_LEN", "-1")
-    monkeypatch.setenv("SGLANG_ENABLE_OVERLAP_PLAN_STREAM", "0")
-    monkeypatch.setenv("SGLANG_ENABLE_DFLASH_DRAFT_KV_RING", str(int(ring)))
-    cfg = ServerArgs(
-        model_path="/models/kimi-k31",
-        device="cuda",
-        kv_cache_dtype="mxfp4",
-        tp_size=8,
-        dcp_size=dcp_size,
-        dcp_comm_backend=comm_backend,
-        page_size=64,
-        attention_backend="dsa",
-        dsa_prefill_backend="triton",
-        dsa_decode_backend="triton",
-        speculative_algorithm="DFLASH",
-        speculative_draft_model_path="/models/draft",
-        speculative_draft_kv_cache_dtype="fp8_e4m3",
-        speculative_dflash_block_size=6,
-        speculative_draft_attention_backend="triton",
-        disable_radix_cache=False,
-        disable_overlap_schedule=False,
-        enable_linear_replayssm_spec=True,
-        linear_attn_verify_backend="triton",
-        enable_amd_monokernel=True,
-        mamba_radix_cache_strategy="extra_buffer",
-        mamba_ssm_dtype="float32",
-        enable_int8_mamba_checkpoint=False,
-    )
-    if final:
-        cfg.speculative_dflash_draft_kv_ring = ring
-        cfg.speculative_num_draft_tokens = 6
-        cfg.speculative_num_steps = cfg.speculative_eagle_topk = 1
-        cfg.speculative_attention_mode = "decode"
-        cfg.cuda_graph_config = CudaGraphConfig(
-            decode=PhaseConfig(), prefill=PhaseConfig()
-        )
-
+def dflash_config(*, dcp_size=1, **changes):
+    cfg = config(speculative_algorithm="DFLASH", tp_size=4, dcp_size=dcp_size)
+    cfg.speculative_draft_model_path = "/models/draft"
+    cfg.speculative_draft_attention_backend = "triton" if dcp_size > 1 else "aiter"
+    cfg.linear_attn_verify_backend = "triton"
+    cfg.linear_attn_backend = "triton"
+    cfg.linear_attn_decode_backend = None
+    cfg.disable_overlap_schedule = False
+    cfg.mamba_radix_cache_strategy = "extra_buffer"
+    cfg.speculative_num_steps = cfg.speculative_eagle_topk = 1
+    cfg.speculative_attention_mode = "decode"
+    for field, value in changes.items():
+        assert hasattr(cfg, field), f"unknown config field {field!r}"
+        setattr(cfg, field, value)
     return cfg
 
 
-@pytest.mark.parametrize("final", [False, True], ids=["raw", "resolved"])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("dcp_size", [1, 2])
+@pytest.mark.parametrize("buckets", [[1, 2], [3, 5]])
+def test_dflash_admits_nonexperimental_launches(monkeypatch, final, dcp_size, buckets):
+    from sglang.srt.model_executor.cuda_graph_config import (
+        Backend,
+        CudaGraphConfig,
+        Phase,
+        PhaseConfig,
+    )
+
+    monkeypatch.setenv("SGLANG_RAGGED_VERIFY_MODE", "compact")
+    monkeypatch.setenv("SGLANG_SIMULATE_ACC_LEN", "2")
+    monkeypatch.setenv("SGLANG_ENABLE_OVERLAP_PLAN_STREAM", "1")
+    cfg = dflash_config(dcp_size=dcp_size, enable_hierarchical_cache=True)
+    cfg.attn_dp_size = cfg.dp_size = cfg.pp_size = cfg.nnodes = 2
+    cfg.speculative_draft_kv_cache_dtype = "bfloat16"
+    cfg.speculative_draft_load_format = "dummy"
+    cfg.speculative_dflash_block_size = cfg.speculative_num_draft_tokens = 5
+    cfg.enable_linear_replayssm_spec = cfg.enable_amd_monokernel = False
+    cfg.enable_strict_thinking = cfg.enable_mixed_chunk = True
+    cfg.enable_int8_mamba_checkpoint = True
+    cfg.mamba_ssm_dtype = "bfloat16"
+    cfg.speculative_dflash_draft_kv_ring = False
+    cfg.dcp_comm_backend = "ag_rs"
+    cfg.max_running_requests = 1
+    cfg.max_mamba_cache_size = 1
+    cfg.cuda_graph_config = CudaGraphConfig(
+        decode=PhaseConfig(backend=Backend.FULL, bs=buckets, max_bs=buckets[-1]),
+        prefill=PhaseConfig(backend=Backend.FULL),
+    )
+    cfg._cuda_graph_config_locked = {(Phase.DECODE, "backend"), (Phase.DECODE, "bs")}
+    if dcp_size == 1:
+        cfg.speculative_num_steps = cfg.speculative_eagle_topk = 2
+        cfg.speculative_attention_mode = "prefill"
+    with override_platform(is_hip=True, is_gfx95=dcp_size > 1):
+        validate_mxfp4_args(cfg, is_hip=True, final=final)
+
+
 @pytest.mark.parametrize(
-    ("dcp_size", "comm_backend", "ring", "incompatible_flag"),
+    ("field", "value", "message"),
     [
-        pytest.param(1, None, False, None, id="dcp1-default"),
-        pytest.param(1, "ag_rs", True, None, id="dcp1-ring-independent"),
-        pytest.param(1, "ag_rs", False, "enable_mixed_chunk", id="dcp1-mixed-chunk"),
-        pytest.param(1, "ag_rs", False, "enable_hierarchical_cache", id="dcp1-hicache"),
-        pytest.param(8, "a2a", True, None, id="dcp8-a2a-ring"),
-        pytest.param(8, "ag_rs", True, None, id="dcp8-no-a2a"),
-        pytest.param(8, "a2a", False, None, id="dcp8-no-ring"),
+        (
+            "speculative_draft_model_path",
+            None,
+            "requires --speculative-draft-model-path",
+        ),
+        ("linear_attn_verify_backend", "flashinfer", "Triton linear-attention verify"),
+        ("mamba_radix_cache_strategy", "no_buffer", "requires extra_buffer"),
     ],
 )
-def test_native_page64_dflash_radix_overlap(
-    monkeypatch, final, dcp_size, comm_backend, ring, incompatible_flag
-):
-    from sglang.srt.runtime_context import override_platform
+def test_dflash_keeps_kernel_and_radix_layout_guards(field, value, message):
+    with pytest.raises(ValueError, match=message):
+        validate_mxfp4_args(dflash_config(**{field: value}), is_hip=True, final=True)
 
-    cfg = _dflash_radix_overlap_config(monkeypatch, final, dcp_size, comm_backend, ring)
-    if incompatible_flag:
-        setattr(cfg, incompatible_flag, True)
 
-    # Test only the MXFP4 policy; the draft backend still validates ring support.
-    with override_platform(is_hip=True, is_cuda=False, is_gfx95=True):
-        kwargs = dict(is_hip=True, native_page64=True, final=final)
-        if incompatible_flag or (dcp_size == 8 and (comm_backend != "a2a" or not ring)):
-            with pytest.raises(ValueError, match="MXFP4 DFLASH requires no radix cache"):
-                validate_mxfp4_args(cfg, **kwargs)
-        else:
-            cfg.speculative_draft_load_format = "dummy"
-            validate_mxfp4_args(cfg, **kwargs)
-            assert cfg.speculative_draft_load_format == "dummy"
-            assert cfg.enable_amd_monokernel is True
+def test_dflash_keeps_resolved_linear_verify_backend_guard():
+    cfg = dflash_config(
+        linear_attn_verify_backend=None, linear_attn_decode_backend="flashinfer"
+    )
+    with pytest.raises(ValueError, match="Triton linear-attention verify"):
+        validate_mxfp4_args(cfg, is_hip=True, final=True)
 
 
 @pytest.mark.parametrize(
-    ("dcp_size", "max_bs"),
+    "disabled", ["disable_radix_cache", "disable_overlap_schedule"]
+)
+def test_dflash_extra_buffer_guard_requires_both_radix_and_overlap(disabled):
+    cfg = dflash_config(mamba_radix_cache_strategy="no_buffer", **{disabled: True})
+    validate_mxfp4_args(cfg, is_hip=True, final=True)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
     [
-        pytest.param(1, 80, id="dcp1-80"),
-        pytest.param(8, 64, id="dcp8-64"),
-        pytest.param(8, 80, id="dcp8-80"),
+        (
+            "speculative_draft_attention_backend",
+            "aiter",
+            "draft-attention-backend triton",
+        ),
+        ("speculative_num_steps", 2, "one speculative step"),
+        ("speculative_eagle_topk", 2, "eagle top-k 1"),
+        ("speculative_attention_mode", "prefill", "decode attention"),
     ],
 )
-def test_native_page64_dflash_automatic_decode_buckets(
-    monkeypatch, dcp_size, max_bs
-):
-    from sglang.srt.arg_groups.cuda_graph_hook import (
-        generate_decode_cuda_graph_batch_sizes,
-    )
-    from sglang.srt.model_executor.cuda_graph_config import Backend, PhaseConfig
-    from sglang.srt.runtime_context import override_platform
-
-    cfg = _dflash_radix_overlap_config(
-        monkeypatch,
-        final=True,
-        dcp_size=dcp_size,
-        comm_backend="a2a" if dcp_size == 8 else None,
-        ring=dcp_size == 8,
-    )
-    cfg.cuda_graph_config.decode = PhaseConfig(
-        backend=Backend.FULL,
-        bs=generate_decode_cuda_graph_batch_sizes(cfg, max_bs),
-        max_bs=max_bs,
-    )
-    with override_platform(is_hip=True, is_cuda=False, is_gfx95=True):
-        validate_mxfp4_args(cfg, is_hip=True, native_page64=True, final=True)
+def test_dflash_dcp_keeps_verify_layout_guards(field, value, message):
+    with override_platform(is_hip=True, is_gfx95=True):
+        with pytest.raises(ValueError, match=message):
+            validate_mxfp4_args(
+                dflash_config(dcp_size=2, **{field: value}), is_hip=True, final=True
+            )
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -309,7 +313,7 @@ def test_native_page64_dflash_automatic_decode_buckets(
 def test_native_fp4_indexer_is_rejected(page_size, final):
     cfg = config(page_size=page_size, enable_dsa_fp4_indexer=True)
     with pytest.raises(ValueError, match="does not support --enable-dsa-fp4-indexer"):
-        validate_mxfp4_args(cfg, is_hip=True, native_page64=page_size == 64, final=final)
+        validate_mxfp4_args(cfg, is_hip=True, final=final)
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -331,19 +335,34 @@ def test_native_hicache_rejects_unsupported_resolved_io(page_size, io_backend, l
         hicache_mem_layout=layout,
     )
     with pytest.raises(ValueError, match="MXFP4 HiCache requires --hicache-io-backend"):
-        validate_mxfp4_args(cfg, is_hip=True, native_page64=page_size == 64, final=True)
+        validate_mxfp4_args(cfg, is_hip=True, final=True)
 
 
 @pytest.mark.parametrize("final", [False, True])
 @pytest.mark.parametrize("page_size", [1, 64])
 @pytest.mark.parametrize("world", [2, 8])
 def test_native_dcp_is_admitted(world, page_size, final):
-    validate_mxfp4_args(
-        config(dcp_size=world, page_size=page_size),
-        is_hip=True,
-        final=final,
-        native_page64=page_size == 64,
-    )
+    with override_platform(is_hip=True, is_gfx95=True):
+        validate_mxfp4_args(
+            config(dcp_size=world, page_size=page_size), is_hip=True, final=final
+        )
+
+
+def test_native_dcp_requires_gfx95():
+    with override_platform(is_hip=True, is_gfx95=False):
+        with pytest.raises(ValueError, match="requires gfx95"):
+            validate_mxfp4_args(config(dcp_size=2), is_hip=True)
+
+
+def test_page64_requires_preshuffle_backend():
+    cfg = config(page_size=64, dsa_paged_mqa_logits_backend="triton")
+    with pytest.raises(ValueError, match="dsa-paged-mqa-logits-backend auto or aiter"):
+        validate_mxfp4_args(cfg, is_hip=True)
+
+
+def test_mxfp4_requires_rocm():
+    with pytest.raises(ValueError, match="requires ROCm"):
+        validate_mxfp4_args(config(), is_hip=False)
 
 
 @pytest.mark.parametrize(
@@ -354,25 +373,35 @@ def test_native_dcp_is_admitted(world, page_size, final):
         ("dcp_size", 16, "must divide the attention TP width"),
         ("attn_cp_size", 2, "--attn-cp-size 1"),
         ("enable_prefill_cp", True, "no --enable-prefill-cp"),
-        ("page_size", 64, "explicit --page-size 64 with AITER preshuffle"),
+        ("device", "cpu", "requires ROCm on --device cuda"),
+        ("page_size", 16, "requires --page-size 1 or 64"),
+        ("page_size", None, "requires --page-size 1 or 64"),
         (
-            "enable_session_radix_cache",
+            "enable_page_major_kv_layout",
             True,
-            "does not support --enable-session-radix-cache",
+            "does not support --enable-page-major-kv-layout",
         ),
-        ("radix_cache_backend", "custom", "does not support --radix-cache-backend"),
+        (
+            "enable_unified_cache_external_linker",
+            True,
+            "does not support --enable-unified-cache-external-linker",
+        ),
+        ("enable_linker_mla_dedup", True, "does not support --enable-linker-mla-dedup"),
+        ("enable_pd_role_switch", True, "does not support --enable-pd-role-switch"),
+        ("attention_backend", "triton", "requires the DSA attention backend"),
+        ("prefill_attention_backend", "triton", "requires the DSA attention backend"),
+        ("decode_attention_backend", "triton", "requires the DSA attention backend"),
         ("enable_hisparse", True, "does not support --enable-hisparse"),
         ("enable_lmcache", True, "does not support --enable-lmcache"),
         ("enable_flexkv", True, "does not support --enable-flexkv"),
-        ("enable_kv_cache_sharding", True, "does not support --enable-kv-cache-sharding"),
+        (
+            "enable_kv_cache_sharding",
+            True,
+            "does not support --enable-kv-cache-sharding",
+        ),
         ("enable_unified_memory", True, "does not support --enable-unified-memory"),
         ("disaggregation_mode", "prefill", "does not support --disaggregation-mode"),
         ("speculative_algorithm", "EAGLE", "does not support --speculative-algorithm"),
-        (
-            "quantization_param_path",
-            "scales.json",
-            "does not support --quantization-param-path",
-        ),
         (
             "prefill_only_disable_kv_cache",
             True,
@@ -400,9 +429,7 @@ def test_other_guards_still_reject(field, value, message):
 def test_other_target_dtypes_return_early(dtype):
     # Non-MXFP4 targets exit before touching radix or any later field, so every
     # field after the early return is deliberately absent.
-    cfg = SimpleNamespace(
-        kv_cache_dtype=dtype, speculative_draft_kv_cache_dtype=None
-    )
+    cfg = SimpleNamespace(kv_cache_dtype=dtype, speculative_draft_kv_cache_dtype=None)
     validate_mxfp4_args(cfg, is_hip=False, final=True)
 
 
@@ -427,6 +454,7 @@ def test_in_tree_uint8_row_sizing_requires_the_native_recipe(monkeypatch):
     monkeypatch.setattr(pools, "_is_hip", True)
     monkeypatch.setattr(pools, "get_model", lambda: cfg)
     monkeypatch.setattr(pools, "get_exec", lambda: SimpleNamespace(kernel=cfg))
+    monkeypatch.setattr(pools, "get_parallel", lambda: SimpleNamespace(attn_dcp_size=1))
     recipe, storage = dtypes.configure_kv_cache_dtype(
         server_args_kv_cache_dtype="mxfp4",
         quant_config=None,
@@ -458,7 +486,7 @@ def test_native_qualification_cli():
         "--speculative-accept-threshold-acc=1.0 "
         "--speculative-draft-load-format dummy".split()
     )
-    validate_mxfp4_args(args, is_hip=True, native_page64=True)
+    validate_mxfp4_args(args, is_hip=True)
     assert args.speculative_draft_load_format == "dummy"
     assert args.kv_cache_dtype == "mxfp4"
     assert args.page_size == 64 and args.max_mamba_cache_size == 32
@@ -466,30 +494,99 @@ def test_native_qualification_cli():
     assert registered_kv_cache_storage_dtype("mxfp4") is None
 
 
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("model_path", ["dummy", "none"])
+def test_mxfp4_dormant_flags_do_not_gate_launch(final, model_path):
+    cfg = config(
+        model_path=model_path,
+        page_size=64,
+        enable_session_radix_cache=True,
+        radix_cache_backend="custom",
+        disaggregation_decode_enable_radix_cache=True,
+        disaggregation_decode_enable_offload_kvcache=True,
+        disaggregation_decode_retraction_backup="host",
+        disaggregation_decode_host_receive_threshold=0.5,
+        speculative_draft_model_path="/models/draft",
+        speculative_draft_kv_cache_dtype="bfloat16",
+        speculative_num_draft_tokens=5,
+        speculative_num_steps=2,
+        quantization_param_path="scales.json",
+        enable_amd_monokernel=True,
+    )
+    cfg.speculative_use_rejection_sampling = True
+    cfg.speculative_accept_threshold_single = 0.9
+    cfg.speculative_eagle_topk = 2
+    validate_mxfp4_args(cfg, is_hip=True, final=final)
+    assert cfg.enable_amd_monokernel is True  # The monokernel hook owns this decision.
+
+
 @pytest.mark.parametrize(
-    "option",
+    ("scope", "field", "value", "message"),
     [
-        "--speculative-accept-threshold-single=0.9",
-        "--speculative-use-rejection-sampling",
-        "--no-speculative-enable-w4a4-mxfp4-megamoe",
-        "--speculative-algorithm DFLASH",
+        (
+            "hf_config",
+            "architectures",
+            ["OtherModel"],
+            "KimiK31ForConditionalGeneration",
+        ),
+        (None, "kv_lora_rank", 256, "latent512"),
+        (None, "qk_rope_head_dim", 32, "RoPE64"),
+        (None, "dtype", "torch.float16", "BF16"),
+        ("hf_text_config", "index_head_dim", 64, "dim128"),
+        ("hf_text_config", "index_kpool", 2, "kpool1"),
+        ("hf_text_config", "index_kpool_compress", True, "uncompressed"),
     ],
 )
-def test_non_default_speculative_cli_options_rejected(option):
-    from sglang.srt.server_args import prepare_server_args
+def test_native_model_abi_guards(scope, field, value, message):
+    model = kimi_model_config()
+    setattr(getattr(model, scope) if scope else model, field, value)
+    with pytest.raises(ValueError, match=message):
+        validate_mxfp4_model(model, dcp_size=1)
 
-    args = prepare_server_args(
-        "--model-path /models/kimi-k31 --kv-cache-dtype mxfp4".split() + option.split()
+
+def test_topk_guard_is_dcp_only():
+    model = kimi_model_config()
+    model.hf_text_config.index_n_heads = 16
+    model.hf_text_config.index_rope_dim = 32
+    validate_mxfp4_model(model, dcp_size=2)
+    model.hf_text_config.index_topk = 1024
+    validate_mxfp4_model(model, dcp_size=1)
+    with pytest.raises(ValueError, match="index_topk == 2048"):
+        validate_mxfp4_model(model, dcp_size=2)
+
+
+@pytest.mark.parametrize(
+    ("is_hip", "is_draft_worker", "draft_dtype", "expected"),
+    [
+        (True, False, "bfloat16", "mxfp4"),
+        (True, True, "bfloat16", "bfloat16"),
+        (True, True, "mxfp4", None),
+        (False, False, "bfloat16", None),
+    ],
+)
+def test_dflash_dtype_selection_keeps_the_rocm_target_only_guard(
+    monkeypatch, is_hip, is_draft_worker, draft_dtype, expected
+):
+    import torch
+
+    from sglang.srt.mem_cache import kv_cache_dtype as dtypes
+
+    monkeypatch.setattr(dtypes, "_is_hip", is_hip)
+    kwargs = dict(
+        server_args_kv_cache_dtype="mxfp4",
+        quant_config=None,
+        model_dtype=torch.bfloat16,
+        is_draft_worker=is_draft_worker,
+        is_dflash=True,
+        speculative_draft_attention_backend="aiter",
+        speculative_draft_kv_cache_dtype=draft_dtype,
     )
-    with pytest.raises(ValueError, match="MXFP4 KV cache does not support"):
-        validate_mxfp4_args(args, is_hip=True)
-
-
-def test_speculative_programmatic_option_rejected():
-    cfg = config()
-    cfg.speculative_eagle_topk = 2
-    with pytest.raises(ValueError, match="--speculative-eagle-topk"):
-        validate_mxfp4_args(cfg, is_hip=True)
+    if expected is None:
+        with pytest.raises(ValueError, match="requires a ROCm target worker"):
+            dtypes.configure_kv_cache_dtype(**kwargs)
+    else:
+        storage = torch.uint8 if expected == "mxfp4" else torch.bfloat16
+        assert dtypes.configure_kv_cache_dtype(**kwargs) == (expected, storage)
 
 
 if __name__ == "__main__":
