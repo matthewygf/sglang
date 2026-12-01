@@ -464,7 +464,8 @@ class KimiK3MoEHipMixin:
             packed_all = packed.new_empty(
                 self.tp_size * packed.shape[0], packed.shape[1]
             )
-            # MORI's wait may host-sync; enqueue all overlapped work before it.
+            # Enqueue the overlapped work before finishing the gather.
+            # Legacy MORI may host-sync; CCO only enqueues GPU work.
             if sdma_ag is not None:
                 sdma_ag.finish()
         finally:

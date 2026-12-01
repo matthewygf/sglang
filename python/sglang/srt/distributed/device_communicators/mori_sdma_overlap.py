@@ -4,8 +4,8 @@ Calls and eligibility must match across TP ranks. The side stream waits for its
 producer here; callers enqueue independent compute before finish(), then join
 the side stream. Legacy AllgatherSdma/All2allSdma transit reuse also requires
 a peer rendezvous (the MoE sites have subsequent TP collectives). The chunked
-helpers perform that rendezvous for legacy collectives. CCO ReduceScatter
-orders inbox reuse entirely on the GPU.
+helpers perform that rendezvous for legacy collectives. CCO AllGather and
+ReduceScatter order inbox reuse entirely on the GPU.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from sglang.srt.distributed.device_communicators.mori_ccosdma_rs import (
     clear_peer_access_already_enabled,
 )
 from sglang.srt.environ import envs
+
+from .mori_ccosdma_ag import CcoSdmaAllGather
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +103,7 @@ class _SdmaState:
     ag: Optional[_Collective] = None
     a2a: Optional[_Collective] = None
     cco_rs: Optional[_Collective] = None
+    cco_ag: Optional[_Collective] = None
     stream: Optional[torch.cuda.Stream] = None
     recv_buf: Optional[torch.Tensor] = None
     tainted: bool = False
@@ -108,7 +111,7 @@ class _SdmaState:
     def has_pending(self) -> bool:
         return any(
             c is not None and c.pending is not None
-            for c in (self.ag, self.a2a, self.cco_rs)
+            for c in (self.ag, self.a2a, self.cco_rs, self.cco_ag)
         )
 
 
@@ -236,16 +239,34 @@ def maybe_init_sdma_overlap(
                     record_streams=False,
                 ),
             )
-            if cco_rs is not None:
-                state.cco_rs = _Collective(cco_rs)
-                state.stream = stream
         except MoriHipInitError:
             raise
         except Exception as exc:
             logger.warning("CCO SDMA ReduceScatter unavailable: %s", exc)
+        else:
+            if cco_rs is not None:
+                state.cco_rs = _Collective(cco_rs)
+                state.stream = stream
+                try:
+                    cco_ag = _init_step(
+                        group,
+                        lambda: CcoSdmaAllGather.try_create(
+                            tp_group,
+                            _CCO_MAX_SHARD_BYTES,
+                            stream,
+                            sdma_queue_count=2,
+                            record_streams=False,
+                        ),
+                    )
+                    if cco_ag is not None:
+                        state.cco_ag = _Collective(cco_ag)
+                except MoriHipInitError:
+                    raise
+                except Exception as exc:
+                    logger.warning("CCO SDMA AllGather unavailable: %s", exc)
 
-    # Never mix CCO with process-global SHMEM. With CCO active, callers
-    # use their ordinary TP AllGather path instead of allocating a legacy heap.
+    # Never mix CCO with process-global SHMEM. If only CCO RS is available,
+    # callers fall back to ordinary TP AllGather instead of a legacy heap.
     if state.cco_rs is None:
         try:
             state.ag, state.a2a = _init_legacy(tp_group)
@@ -337,7 +358,17 @@ class _SdmaOp:
 
 
 class SdmaAllGather(_SdmaOp):
-    pass
+    def _post(self, target: torch.Tensor, count: int) -> None:
+        if self.collective is self.state.cco_ag:
+            self.collective.op.post_sdma(self.input, stream=self.stream)
+        else:
+            super()._post(target, count)
+
+    def _wait(self) -> None:
+        if self.collective is self.state.cco_ag:
+            self.collective.op.wait_and_copy(self.output, stream=self.stream)
+        else:
+            super()._wait()
 
 
 @dataclass
@@ -376,9 +407,32 @@ def try_start_sdma_all_gather(
     if input.nbytes % 4 or output.nbytes > _TRANSIT_BYTES:
         return None
     state = _get_state(tp_group, stream)
-    if state is None or state.ag is None:
+    if state is None:
         return None
 
+    if state.cco_ag is not None:
+        shard_bytes = input.nbytes
+        # Validate the output before posting: a rejected copy would strand peers.
+        in_ptr, out_ptr = input.data_ptr(), output.data_ptr()
+        local = out_ptr + tp_group.rank_in_group * shard_bytes
+        if (
+            not _cco_shard_supported(shard_bytes)
+            or in_ptr % 16
+            or out_ptr % 16
+            or (
+                in_ptr != local
+                and in_ptr < out_ptr + output.nbytes
+                and out_ptr < in_ptr + shard_bytes
+            )
+        ):
+            return None
+        stream.wait_stream(torch.cuda.current_stream(input.device))
+        handle = SdmaAllGather(state, state.cco_ag, stream, input, output)
+        handle._start(output, 0)
+        return handle
+
+    if state.ag is None:
+        return None
     stream.wait_stream(torch.cuda.current_stream(input.device))
     handle = SdmaAllGather(state, state.ag, stream, input, output)
     # AllgatherSdma converts tensor elements to U32 words internally.
@@ -648,7 +702,7 @@ def try_chunked_sdma_all_gather(
     side_stream: Optional[torch.cuda.Stream],
     consume: Callable[[RowChunk, torch.Tensor], None],
 ) -> bool:
-    """Pipeline eager MORI gathers with compute-stream consumers.
+    """Pipeline legacy MORI gathers with compute-stream consumers.
 
     The consumer borrows each rank-major chunk until its compute-stream work
     retires; it must not retain the gather buffer for later use.
@@ -681,7 +735,7 @@ def try_chunked_sdma_all_gather(
         chunks = plan.chunks
         handle, gathered = start(chunks[0])
         for i, chunk in enumerate(chunks):
-            # Eager MORI wait_async has synchronized the transit copy-out
+            # Legacy MORI wait_async synchronizes the transit copy-out
             # before the rendezvous lets any peer PUT into transit again.
             handle.finish()
             current.wait_stream(side_stream)

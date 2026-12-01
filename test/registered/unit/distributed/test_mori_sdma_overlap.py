@@ -90,6 +90,7 @@ def fake_mori(monkeypatch):
     monkeypatch.setattr(
         overlap.CcoSdmaReduceScatter, "try_create", Mock(return_value=None)
     )
+    monkeypatch.setattr(overlap.CcoSdmaAllGather, "try_create", Mock(return_value=None))
 
     names = ["mori", "mori.ccl", "mori.ccl.collective", "mori.shmem", "mori.shmem.api"]
     mori, ccl, collective, shmem, api = [ModuleType(name) for name in names]
@@ -256,6 +257,107 @@ def test_all_gather_uses_element_count_and_split_wait(eager_hip, fake_mori):
     ag.wait_async.assert_called_once_with(stream=stream)
     with pytest.raises(RuntimeError, match="not pending"):
         handle.finish()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_cco_all_gather_split_enqueue(eager_hip, fake_mori, abort):
+    group, stream, current = eager_hip
+    cco = Mock(spec=["post_sdma", "wait_and_copy"])
+    create = overlap.CcoSdmaAllGather.try_create
+    create.return_value = cco
+    overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+    output, input = _tensors(False)
+    if abort:
+        # The local shard may alias its output slot, including on nonzero ranks.
+        group.rank_in_group = 3
+        input = output.narrow(0, group.rank_in_group * ROWS_PER_RANK, ROWS_PER_RANK)
+    start = overlap.try_start_sdma_all_gather
+    handle = start(output, input, group, stream)
+    assert isinstance(handle, overlap.SdmaAllGather)
+    assert overlap._state.cco_ag.pending is handle
+    stream.wait_stream.assert_called_once_with(current)
+    create.assert_called_once_with(
+        group, 32 * 1024 * 1024, stream, sdma_queue_count=2, record_streams=False
+    )
+    cco.post_sdma.assert_called_once_with(input, stream=stream)
+    cco.wait_and_copy.assert_not_called()
+    with pytest.raises(RuntimeError, match="already pending"):
+        start(output, input, group, stream)
+
+    def assert_drained(stream):
+        cco.wait_and_copy.assert_called_once_with(output, stream=stream)
+
+    current.wait_stream.side_effect = assert_drained
+    if abort:
+        handle.abort()
+        handle.abort()
+        current.wait_stream.assert_called_once_with(stream)
+        with pytest.raises(RuntimeError, match="tainted"):
+            start(output, input, group, stream)
+    else:
+        handle.finish()
+        current.wait_stream.assert_not_called()
+    cco.post_sdma.assert_called_once_with(input, stream=stream)
+    cco.wait_and_copy.assert_called_once_with(output, stream=stream)
+    assert not overlap._state.has_pending()
+    assert overlap._state.tainted is abort
+    torch.Tensor.record_stream.assert_not_called()
+    fake_mori.shmem.shmem_init_attr.assert_not_called()
+    fake_mori.ccl.AllgatherSdma.assert_not_called()
+    overlap.dist.barrier.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "guard", ["input", "output", "shard_bytes", "capacity", "overlap"]
+)
+def test_cco_all_gather_declines_before_post(monkeypatch, eager_hip, fake_mori, guard):
+    group, stream, _ = eager_hip
+    overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+    cco = overlap.CcoSdmaAllGather.try_create.return_value = Mock()
+    overlap.maybe_init_sdma_overlap(group)
+    output, input = _tensors(False)
+    if guard == "input":
+        input = input.new_empty(input.numel() + 2)[2:].view_as(input)
+    elif guard == "output":
+        output = output.new_empty(output.numel() + 2)[2:].view_as(output)
+    elif guard == "shard_bytes":
+        output, input = _tensors(False, rows=1, cols=6)
+    elif guard == "capacity":
+        # Bypass the common transit limit to exercise the CCO shard limit itself.
+        input = torch.empty(32 * 1024 * 1024 // 2 + 8, dtype=torch.bfloat16)
+        output = input.new_empty(WORLD_SIZE * input.numel())
+        monkeypatch.setattr(overlap, "_TRANSIT_BYTES", output.nbytes)
+    elif guard == "overlap":
+        input = output.view(-1)[8 : 8 + input.numel()].view_as(input)
+    assert overlap.try_start_sdma_all_gather(output, input, group, stream) is None
+    cco.post_sdma.assert_not_called()
+    stream.wait_stream.assert_not_called()
+    fake_mori.ccl.AllgatherSdma.assert_not_called()
+    assert not overlap._state.has_pending()
+    assert not overlap._state.tainted
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError, overlap.MoriHipInitError])
+def test_cco_all_gather_setup_failure(eager_hip, fake_mori, caplog, failure):
+    group, stream, _ = eager_hip
+    rs = overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+    create = overlap.CcoSdmaAllGather.try_create
+    if failure is not None:
+        create.side_effect = failure("AG setup failed")
+    if failure is overlap.MoriHipInitError:
+        with pytest.raises(failure, match="AG setup failed"):
+            overlap.maybe_init_sdma_overlap(group)
+        assert overlap._state is None
+    else:
+        overlap.maybe_init_sdma_overlap(group)
+        assert overlap._state.cco_ag is None
+        assert overlap._state.cco_rs.op is rs
+        assert overlap._state.stream is stream
+        assert overlap.try_start_sdma_all_gather(*_tensors(False), group, stream) is None
+        assert ("CCO SDMA AllGather unavailable:" in caplog.text) == (failure is not None)
+    create.assert_called_once()
+    fake_mori.shmem.shmem_init_attr.assert_not_called()
+    fake_mori.ccl.AllgatherSdma.assert_not_called()
 
 
 def test_reduce_scatter_uses_peer_word_count_and_fp32_sum(eager_hip, fake_mori):
@@ -456,6 +558,7 @@ def test_eager_init_is_idempotent_and_barrier_aligned(
     create = overlap.CcoSdmaReduceScatter.try_create
     create.assert_called_once()
     assert create.return_value is overlap._state.cco_rs is None
+    overlap.CcoSdmaAllGather.try_create.assert_not_called()
     overlap.dist.barrier.assert_called_once_with(group=group.cpu_group)
     assert overlap._state.stream is None
     for rs in (False, True):
@@ -500,7 +603,7 @@ def test_collective_error_taints_group(eager_hip, fake_mori, kind, failure):
 
 
 @pytest.mark.parametrize(
-    "mode", ["enabled", "disabled", "declined", "ag_error", "rs_error"]
+    "mode", ["enabled", "cco_ag", "disabled", "declined", "ag_error", "rs_error"]
 )
 def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     group, side_stream, current = eager_hip
@@ -553,6 +656,35 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
         op.wait_async.side_effect = lambda *, stream, name=name: side_event(
             f"{name}_wait"
         )
+
+    if mode == "cco_ag":
+        cco_ag = overlap.CcoSdmaAllGather.try_create.return_value = Mock()
+        cco_rs = overlap.CcoSdmaReduceScatter.try_create.return_value = Mock()
+        ag_source = None
+
+        def ag_post(source, *, stream):
+            nonlocal ag_source
+            assert stream is side_stream
+            events.append("ag_start")
+            ag_source = source
+
+        def ag_wait(output, *, stream):
+            side_event("ag_wait")
+            output.copy_(ag_source.repeat(WORLD_SIZE, 1))
+
+        cco_ag.post_sdma.side_effect = ag_post
+        cco_ag.wait_and_copy.side_effect = ag_wait
+
+        def rs_post(source, *, stream):
+            assert stream is side_stream
+            events.append("rs_start")
+
+        def rs_wait(output, *, stream):
+            side_event("rs_wait")
+            output.zero_()
+
+        cco_rs.post_sdma.side_effect = rs_post
+        cco_rs.wait_and_reduce.side_effect = rs_wait
 
     starts = [Mock(wraps=_start(rs)) for rs in (False, True)]
     if mode == "declined":
@@ -622,10 +754,14 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
     else:
         run()
         assert current.wait_stream.call_count == 2
-        if mode == "enabled":
+        if mode in ("enabled", "cco_ag"):
             state = overlap._state
-            assert state.ag.pending is state.a2a.pending is None
+            assert not state.has_pending()
             assert not state.tainted
+        if mode == "cco_ag":
+            assert state.cco_ag.op is cco_ag
+            torch.Tensor.record_stream.assert_not_called()
+            fake_mori.ccl.AllgatherSdma.assert_not_called()
 
     assert [start.call_count for start in starts] == (
         [0, 0] if mode == "disabled" else [1, int(mode != "ag_error")]
@@ -645,7 +781,7 @@ def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode):
         assert events == front
     else:
         assert events == front + ["tp_ag"] + routed_events + (
-            ["tp_rs"] if mode == "enabled" else []
+            ["tp_rs"] if mode in ("enabled", "cco_ag") else []
         )
 
 
