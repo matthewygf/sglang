@@ -120,13 +120,26 @@ def reduce_scatter_rows_and_read_ffn_input(
     if not read.takes(num_tokens):
         return None
     group = get_parallel().attn_tp_group
-    world, rank = group.world_size, group.rank_in_group
+    world = group.world_size
     padded = -(-num_tokens // world) * world
     rows = padded // world
     if padded != num_tokens:
         hidden_states = _padded_rows(hidden_states, padded)
     reduced = hidden_states.new_empty(rows, hidden_size)
     group.reduce_scatter_tensor(reduced, hidden_states.contiguous())
+    return read_reduced_rows_and_ffn_input(state, reduced, residual, num_tokens, norm)
+
+
+def read_reduced_rows_and_ffn_input(
+    state: "AttnBankState", reduced: torch.Tensor, residual, num_tokens: int, norm
+):
+    """Read the FFN input from an already-reduced padded attention-TP shard."""
+    group = get_parallel().attn_tp_group
+    world, rank = group.world_size, group.rank_in_group
+    rows, hidden_size = reduced.shape
+    if rows != -(-num_tokens // world):
+        raise ValueError("reduced shard must have the padded attention-TP width")
+    read = state.ffn_row_shard
     start, valid = row_shard(num_tokens, world, rank)
     if valid == 0:
         # this rank's padded rows all lie past the last token
@@ -151,7 +164,7 @@ def reduce_scatter_rows_and_read_ffn_input(
     if read.shard_front is not None and read.shard_front(normed, num_tokens):
         # the FFN keeps what it gathered; its input rows are never read
         return normed.new_empty(1, 1).expand(num_tokens, hidden_size), written
-    gathered = normed.new_empty(padded, hidden_size)
+    gathered = normed.new_empty(rows * world, hidden_size)
     group.all_gather_into_tensor(gathered, normed.contiguous())
     return gathered[:num_tokens], written
 

@@ -1,7 +1,7 @@
 import builtins
 import sys
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +10,18 @@ import torch
 
 from sglang.srt.distributed.device_communicators import mori_sdma_overlap as overlap
 from sglang.srt.distributed.device_communicators import row_chunk_sdma as row_chunk
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.residual import attn_bank, attn_bank_hip
+from sglang.srt.layers.layer_boundary.residual.add_norm import REPLACE_AT_EXIT
+from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.kimi_k3_amd import kimi_k3_hip, moe
+from sglang.test.boundary_fixtures import Norm, parallel_of, planning
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -865,6 +877,372 @@ def test_chunked_failure_drains_and_taints(eager_hip, fake_mori, failure):
     assert overlap._state.tainted and not overlap._state.has_pending()
     with pytest.raises(RuntimeError, match="tainted"):
         row_chunk.try_chunked_sdma_reduce_scatter(local, **args)
+
+
+@pytest.mark.parametrize(
+    "mode,num_tokens",
+    [
+        ("sdma", 4095),
+        ("sdma", 4096),
+        ("sdma", 8191),
+        ("sdma", 8192),
+        ("disabled", 8192),
+        ("declined", 8192),
+        ("ag_error", 8192),
+        ("gate_error", 8192),
+        ("packed_error", 4096),
+        ("packed_error", 8192),
+        ("rs_error", 4096),
+    ],
+)
+def test_moe_side_stream_overlap(monkeypatch, eager_hip, fake_mori, mode, num_tokens):
+    group, side_stream, current = eager_hip
+    use_sdma = mode not in ("disabled", "declined")
+    use_1hop = use_sdma and num_tokens >= 8192
+    packed_uses_sdma = use_sdma and num_tokens >= 4096
+    rows = (num_tokens + WORLD_SIZE - 1) // WORLD_SIZE
+    padded_rows = rows * WORLD_SIZE
+    monkeypatch.setenv("SGLANG_AMD_SDMA_OVERLAP", str(int(mode != "disabled")))
+    monkeypatch.setattr(moe, "_use_sdma_overlap", overlap.sdma_overlap_enabled())
+    monkeypatch.setattr(moe, "_eager_side_stream", lambda: side_stream)
+    monkeypatch.setattr(moe, "get_parallel", lambda: SimpleNamespace(tp_group=group))
+    events = []
+    active = current
+
+    @contextmanager
+    def use_stream(stream):
+        nonlocal active
+        assert active is current
+        active = stream
+        try:
+            yield
+        finally:
+            active = current
+
+    monkeypatch.setattr(torch.cuda, "stream", use_stream)
+
+    def side_event(event):
+        assert active is side_stream
+        events.append(event)
+
+    normed_ready = object()
+
+    def record_event():
+        events.append("normed_record")
+        return normed_ready
+
+    def wait_event(event):
+        assert active is current and event is normed_ready
+        events.append("normed_wait")
+
+    def join_stream(stream):
+        assert active is current and stream is side_stream
+        events.append("join_stream")
+
+    side_stream.record_event = record_event
+    current.wait_event = wait_event
+    current.wait_stream.side_effect = join_stream
+
+    def tp_ag(output, source):
+        side_event("tp_ag")
+        output.copy_(source.repeat(WORLD_SIZE, 1))
+
+    def tp_rs(output, source):
+        side_event("tp_rs")
+        output.copy_(source[: output.shape[0]])
+
+    group.all_gather_into_tensor, group.reduce_scatter_tensor = tp_ag, tp_rs
+    colls = fake_mori.colls
+    normed_view = None
+
+    def onehop_post(source, *, stream):
+        nonlocal normed_view
+        assert stream is side_stream
+        events.append("onehop_post")
+        normed_view = source.repeat(WORLD_SIZE, 1)
+        return normed_view
+
+    def onehop_release(stream):
+        assert stream is active is current
+        events.append("onehop_release")
+
+    def all_gather(output, source, *, stream):
+        assert stream is side_stream
+        side_event("ag_start")
+        output.copy_(source.repeat(WORLD_SIZE, 1))
+
+    def reduce_scatter(output, source, *, stream):
+        assert stream is side_stream
+        side_event("rs_start")
+        output.zero_()
+
+    colls.ag_1hop.post_sdma.side_effect = onehop_post
+    colls.ag_1hop.release_credit.side_effect = onehop_release
+    colls.ag.all_gather.side_effect = all_gather
+    colls.rs.reduce_scatter.side_effect = reduce_scatter
+
+    start_1hop = Mock(wraps=overlap.try_start_sdma_all_gather_1hop)
+    starts = [Mock(wraps=_start(rs)) for rs in (False, True)]
+    if mode == "declined":
+        for start in starts:
+            start.return_value = None
+        start_1hop.return_value = (None, None)
+    monkeypatch.setattr(moe, "try_start_sdma_all_gather_1hop", start_1hop)
+    monkeypatch.setattr(moe, "try_start_sdma_all_gather", starts[0])
+    monkeypatch.setattr(moe, "try_start_sdma_reduce_scatter", starts[1])
+
+    layer = moe.KimiK3MoEHipMixin()
+    layer._row_front_on = True
+    layer._a8w4_moe_min_tokens, layer._a8w4_moe_max_tokens = 1, padded_rows
+    layer.tp_size, layer.moe_hidden_size = WORLD_SIZE, H
+    layer._front_sizes = (1, 1, H)
+    layer._front_w = torch.empty(sum(layer._front_sizes), H)
+    layer.topk = lambda inputs, logits: SimpleNamespace(
+        topk_ids=torch.zeros_like(logits, dtype=torch.int32), topk_weights=logits
+    )
+    gate = SimpleNamespace(weight=object())
+    down = SimpleNamespace(weight=object())
+    layer.shared_experts = SimpleNamespace(
+        gate_up_proj=gate, down_proj=down, act_fn=lambda x: x
+    )
+
+    def gemm(inputs, weight, *, out_dtype=torch.bfloat16):
+        assert active is current
+        if weight is gate.weight:
+            events.append("shared_gate")
+            assert inputs.shape[0] == padded_rows
+            if use_1hop:
+                assert inputs is normed_view
+            if mode == "gate_error":
+                raise ValueError("compute failed")
+            return inputs.to(out_dtype)
+        if weight is down.weight:
+            events.append("shared_down")
+            if mode == "packed_error":
+                raise ValueError("compute failed")
+            return inputs.to(out_dtype)
+        events.append("front_compute")
+        if mode == "ag_error":
+            raise ValueError("compute failed")
+        return torch.zeros(inputs.shape[0], 1 + H, dtype=out_dtype)
+
+    def routed(inputs, ids, weights, output, *, a_mx):
+        assert active is current
+        assert inputs.shape[0] == ids.shape[0] == weights.shape[0] == num_tokens
+        assert all(t.shape[0] == num_tokens for t in a_mx)
+        events.append("routed_compute")
+        if mode == "rs_error":
+            raise ValueError("compute failed")
+        output.zero_()
+
+    def quant(inputs):
+        # The packed shard (8 quant bytes + 8 top-k bytes per row) is 16-byte aligned.
+        return torch.zeros((2, inputs.shape[0], 4), dtype=torch.uint8)
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.models.kimi_k3", SimpleNamespace(_k3_bf16_gemm=gemm)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.kernels.ops.moe.k3_a8w4_gfx950",
+        SimpleNamespace(quant_mxfp8=quant),
+    )
+    layer._run_a8w4 = routed
+    layer._row_tail = Mock(return_value=object())
+    _, normed = _tensors(False, rows=rows)
+
+    def run():
+        assert layer.shard_front(normed, num_tokens)
+        events.append("shard_front_return")
+        assert (
+            layer._forward_row_front(torch.zeros(rows, H), num_tokens)
+            is layer._row_tail.return_value
+        )
+
+    if mode.endswith("_error"):
+        with pytest.raises(ValueError, match="compute failed"):
+            run()
+        # Unwinding under a started collective drains it and refuses reuse.
+        assert not overlap._state.has_pending()
+        assert overlap._state.tainted
+    else:
+        run()
+        if mode == "sdma":
+            assert not overlap._state.has_pending()
+            assert not overlap._state.tainted
+    torch.Tensor.record_stream.assert_not_called()
+
+    assert layer._row_front_out is None
+    assert start_1hop.call_count == int(mode != "disabled" and num_tokens >= 8192)
+    assert starts[0].call_count == int(
+        mode not in ("disabled", "ag_error") and num_tokens >= 4096
+    )
+    assert starts[1].call_count == int(
+        mode not in ("disabled", "ag_error", "gate_error", "packed_error")
+    )
+    assert colls.ag_1hop.post_sdma.call_count == int(use_1hop)
+    assert colls.ag_1hop.release_credit.call_count == int(use_1hop)
+
+    front = ["onehop_post" if use_1hop else "tp_ag", "front_compute"]
+    if mode == "ag_error":
+        # The borrowed view is returned after the side stream is joined.
+        assert events == front + ["join_stream", "onehop_release"]
+        return
+    # The shared experts read the normed gather while the packed gather is in
+    # flight; the one-hop credit returns right after its last read.
+    shared = ["shard_front_return", "normed_wait", "shared_gate"]
+    if use_1hop:
+        shared.append("onehop_release")
+    if mode != "gate_error":
+        shared.append("shared_down")
+    expected = front + [
+        "normed_record",
+        "ag_start" if packed_uses_sdma else "tp_ag",
+        *shared,
+        "join_stream",
+    ]
+    if mode not in ("gate_error", "packed_error"):
+        # The routed experts run under the shared reduce-scatter.
+        expected += ["rs_start" if use_sdma else "tp_rs", "routed_compute"]
+        if mode != "rs_error":
+            expected.append("tp_rs")
+        expected.append("join_stream")
+    assert events == expected
+
+
+def test_k3_chunked_projection_skips_small_batches(monkeypatch):
+    get_parallel = Mock(side_effect=AssertionError("unexpected chunked preflight"))
+    monkeypatch.setattr(kimi_k3_hip, "get_parallel", get_parallel)
+    result = kimi_k3_hip.run_chunked_o_proj_hip(
+        None, _row_ids(12287), None, None, None, 2
+    )
+    assert result is None
+    get_parallel.assert_not_called()
+
+
+@pytest.mark.parametrize("declines", [False, True])
+def test_k3_chunked_projection_hands_off_to_bank_read(
+    monkeypatch, eager_hip, fake_mori, declines
+):
+    group, stream, _ = eager_hip
+    overlap.maybe_init_sdma_overlap(group)
+    parallel = parallel_of(
+        attn_dp=1, attn_tp=WORLD_SIZE, tp_group=group, attn_tp_group=group
+    )
+    monkeypatch.setattr(kimi_k3_hip, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(kimi_k3_hip, "_eager_side_stream", lambda: stream)
+    monkeypatch.setattr(attn_bank_hip, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(attn_bank, "_is_gfx95", True)
+    monkeypatch.setattr(attn_bank, "attn_bank_hip", attn_bank_hip, raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(gcnArchName="gfx950:sramecc+"),
+    )
+    if declines:
+        monkeypatch.setattr(overlap, "_CCO_MAX_SHARD_BYTES", 16)
+
+    class Unquantized:
+        def apply(self, proj, x):
+            return torch.nn.functional.linear(x, proj.weight)
+
+    class Projection(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(kimi_k3_hip, "RowParallelLinear", Projection)
+    monkeypatch.setattr(kimi_k3_hip, "UnquantizedLinearMethod", Unquantized)
+    x = _row_ids(4099).repeat(1, 2)  # 16-byte BF16 rows
+    width = x.shape[1]
+    monkeypatch.setattr(kimi_k3_hip, "_MIN_CHUNKED_OPROJ_TOKENS", x.shape[0])
+    proj = Projection(
+        tp_group=group,
+        input_size_per_partition=width,
+        output_size=width,
+        bias=None,
+        input_is_parallel=True,
+        reduce_results=False,
+        use_decode_attn_tp=False,
+        quant_method=Unquantized(),
+        weight=torch.eye(width, dtype=x.dtype),
+    )
+    plan = row_chunk.make_row_chunk_plan(x.shape[0], WORLD_SIZE, 4)
+    start, valid = attn_bank_hip.row_shard(x.shape[0], WORLD_SIZE, group.rank_in_group)
+    # Use the same sum in the fixture's default reduce-scatter and the SDMA one.
+    original_rs = Mock(
+        side_effect=lambda out, src: out.copy_(src[start : start + valid] * WORLD_SIZE)
+    )
+    group.reduce_scatter_tensor = original_rs
+    group.all_gather_into_tensor = lambda out, src: out.copy_(src.repeat(WORLD_SIZE, 1))
+
+    def sdma_rs(output, source, *, stream):
+        rows = source.view(WORLD_SIZE, output.shape[0], -1)
+        output.copy_(rows[group.rank_in_group] * WORLD_SIZE)
+
+    fake_mori.colls.rs.reduce_scatter.side_effect = sdma_rs
+    state = attn_bank.AttnBankState(
+        bank=SimpleNamespace(require=lambda: SimpleNamespace(forward=bank_forward)),
+        attn_score_proj=None,
+        attn_score_norm=None,
+        ffn_score_proj=None,
+        ffn_score_norm=None,
+        ffn_row_shard=attn_bank_hip.RowShardRead(lambda n: n == x.shape[0]),
+    )
+
+    def bank_forward(reduced, residual, *_args, rows):
+        assert rows == slice(start, start + valid)
+        assert reduced.shape == (valid, proj.output_size)
+        head = reduced + residual
+        return head * 2, head
+
+    ops = state.residual_ops()
+    full_projection = Mock(wraps=lambda h: proj.quant_method.apply(proj, h))
+
+    def attend(h, *args, chunked_o_proj):
+        result = chunked_o_proj(h)
+        return full_projection(h) if result is None else result
+
+    with planning(parallel, boundary_reduction="ar"):
+        with layer_stack():
+            attn, ffn = append_stages(
+                (declare_attn(read=ops.attn_readout, update=ops.attn_update), Norm()),
+                (
+                    declare_ffn(
+                        read=ops.ffn_readout, update=REPLACE_AT_EXIT, sparse=True
+                    ),
+                    Norm(),
+                ),
+            )
+        layer = SimpleNamespace(
+            _row_shards=state.ffn_row_shard.takes,
+            _attend=attend,
+            self_attn=SimpleNamespace(o_proj=proj),
+            attn_boundary=attn,
+            ffn_boundary=ffn,
+        )
+        batch = SimpleNamespace(
+            input_ids=torch.arange(x.shape[0]),
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=None,
+            residual_stream=ResidualStream(x),
+        )
+        expected = ffn.prepare(attn.finish(x, batch), batch)
+        expected_residual = batch.residual_stream.residual
+        original_rs.reset_mock()
+        batch.residual_stream = ResidualStream(x)
+        result, read = kimi_k3_hip.run_chunked_o_proj_hip(
+            layer, x, None, batch, None, 4
+        )
+        if declines:
+            assert read is None
+            actual = ffn.prepare(attn.finish(result, batch), batch)
+        else:
+            assert result.shape == (plan.shard_rows, proj.output_size)
+            actual = read()
+        assert original_rs.call_count == full_projection.call_count == int(declines)
+        assert fake_mori.colls.rs.reduce_scatter.call_count == (0 if declines else 4)
+        assert torch.equal(actual, expected)
+        assert torch.equal(batch.residual_stream.residual, expected_residual)
+        assert not overlap._state.tainted and not overlap._state.has_pending()
 
 
 if __name__ == "__main__":
