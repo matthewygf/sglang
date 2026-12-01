@@ -92,6 +92,21 @@ def sparse_mla_prefill_mxfp4_gfx950(
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
 
+def sparse_mla_mxfp4_decode_splits(rows: int, topk: int = 2048) -> int:
+    """Choose split-key CTAs for MXFP4, bounded by the number of 32-key tiles."""
+    if rows <= 6:
+        splits = 32
+    elif rows <= 12:
+        splits = 16
+    elif rows <= 128:
+        splits = 8
+    elif rows <= 512:
+        splits = 4
+    else:
+        splits = 2
+    return min(splits, max(1, (topk + 31) // 32))
+
+
 def sparse_mla_split_mxfp4_gfx950(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,

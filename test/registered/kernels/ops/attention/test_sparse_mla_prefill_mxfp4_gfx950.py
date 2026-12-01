@@ -1,7 +1,7 @@
 """Option B prefill checks. Default: CPU-only T0a/T0b in the pinned GPU-free image.
 
-Expose this checkout as `sglang` on PYTHONPATH. GPU tests are explicit:
-  --test T1 T2 T3 T4 T5 bench
+Expose this checkout as `sglang` on PYTHONPATH. T5 is a CPU dispatch check; GPU tests are explicit:
+  --test T1 T2 T3 T4 bench
 """
 
 import argparse
@@ -213,41 +213,89 @@ def t4():
 
 def t5():
     mod = importlib.import_module(DSA + MOD)
+    fp8_mod = importlib.import_module(DSA + "sparse_mla_prefill_gfx950")
     dispatch = importlib.import_module(DSA + "triton_sparse_mla")
-    q, qr, kv, ix = inputs(17, 12, 33)
-    native_result, single_result, split_result = object(), object(), object()
+    # Only dispatch is under test: use real layouts on the CPU, mock launches.
+    q = torch.empty((513, 12, D), dtype=torch.bfloat16)
+    qr = torch.empty((513, 12, DR), dtype=torch.bfloat16)
+    kv = torch.empty((1, 1, 400), dtype=torch.uint8)
+    kv_fp8 = torch.empty((1, 1, 656), dtype=torch.uint8)
+    ix = torch.empty((513, 1, TOPK), dtype=torch.int32)
+    native_result, native_split_result = object(), object()
+    single_result, split_result = object(), object()
     with (
         patch.object(dispatch, "_cu_count", return_value=16),
-        patch.object(dispatch, "_sparse_mla_block_k", return_value=32),
+        patch.object(dispatch, "_sparse_mla_block_k", return_value=64),
         patch.object(dispatch, "is_gfx95_supported", return_value=True) as gfx95,
-        patch.object(mod, "sparse_mla_prefill_mxfp4_gfx950", return_value=native_result) as run,
-        patch.object(dispatch, "_triton_sparse_mla_fwd_single", return_value=single_result),
-        patch.object(dispatch, "_triton_sparse_mla_fwd_splitk", return_value=split_result),
+        patch.object(
+            mod, "sparse_mla_prefill_mxfp4_gfx950", return_value=native_result
+        ) as run,
+        patch.object(
+            mod, "sparse_mla_split_mxfp4_gfx950", return_value=native_split_result
+        ) as split,
+        patch.object(fp8_mod, "sparse_mla_split_gfx950") as fp8_split,
+        patch.object(
+            dispatch, "_triton_sparse_mla_fwd_single", return_value=single_result
+        ),
+        patch.object(
+            dispatch, "_triton_sparse_mla_fwd_splitk", return_value=split_result
+        ),
         patch.dict(os.environ),
     ):
         fwd = dispatch.triton_sparse_mla_fwd
         opts = dict(kv_format="mxfp4", return_lse=True)
         os.environ.pop(GATE, None)
         assert fwd(q, qr, kv, ix, SM, **opts) is single_result
+        assert fwd(q[:6], qr[:6], kv, ix[:6], SM, **opts) is split_result
         run.assert_not_called()
+        split.assert_not_called()
         os.environ[GATE] = "1"
         assert fwd(q, qr, kv, ix, SM, **opts) is native_result
         run.assert_called_once_with(q, qr, kv, ix, SM, d_v=D, return_lse=True)
         run.reset_mock()
-        assert fwd(q[:16], qr[:16], kv, ix[:16], SM, **opts) is split_result
-        kv_bad_stride = torch.empty((kv.shape[0], 1, 402), device=kv.device, dtype=kv.dtype)[..., :400]
+        for rows, splits in [
+            (1, 32),
+            (6, 32),
+            (7, 16),
+            (12, 16),
+            (13, 8),
+            (128, 8),
+            (129, 4),
+            (512, 4),
+        ]:
+            args = q[:rows], qr[:rows], kv, ix[:rows], SM
+            assert fwd(*args, **opts) is native_split_result
+            split.assert_called_once_with(*args, splits, d_v=D, return_lse=True)
+            split.reset_mock()
+        args = q[:6], qr[:6], kv, ix[:6, :, :33], SM
+        assert fwd(*args, **opts) is native_split_result
+        split.assert_called_once_with(*args, 2, d_v=D, return_lse=True)
+        split.reset_mock()
+        for rows in (6, 12):
+            assert (
+                fwd(q[:rows], qr[:rows], kv_fp8, ix[:rows], SM, kv_format="auto")
+                is split_result
+            )
+        fp8_split.assert_not_called()
+        assert dispatch._scaled_kv_block_k(kv, False, kv_mxfp4=True) <= 32
+        kv_bad_stride = torch.empty((kv.shape[0], 1, 402), dtype=kv.dtype)[..., :400]
         assert fwd(q, qr, kv_bad_stride, ix, SM, **opts) is single_result
-        kv_bad_base = torch.empty((kv.shape[0], 1, 416), device=kv.device, dtype=kv.dtype)[..., 1:401]
+        kv_bad_base = torch.empty((kv.shape[0], 1, 416), dtype=kv.dtype)[..., 1:401]
         assert fwd(q, qr, kv_bad_base, ix, SM, **opts) is single_result
-        lengths = torch.full((17,), 1, dtype=torch.int32, device=q.device)
-        assert fwd(q, qr, kv, ix, SM, topk_length=lengths, **opts) is split_result
+        lengths = torch.ones(6, dtype=torch.int32)
+        assert (
+            fwd(q[:6], qr[:6], kv, ix[:6], SM, topk_length=lengths, **opts)
+            is split_result
+        )
         gfx95.return_value = False
-        assert fwd(q, qr, kv, ix, SM, **opts) is single_result
+        assert fwd(q[:6], qr[:6], kv, ix[:6], SM, **opts) is split_result
+        assert dispatch._scaled_kv_block_k(kv, False, kv_mxfp4=True) == 64
         gfx95.return_value = True
         os.environ[GATE] = "0"
         assert fwd(q, qr, kv, ix, SM, **opts) is single_result
         run.assert_not_called()
-    print("T5 PASS: opt-in/off, CU threshold, layout, explicit lengths and arch fallback")
+        split.assert_not_called()
+    print("T5 PASS: opt-in MXFP4 splits, FP8 dispatch, tile cap and fallback guards")
 
 
 def benchmark():
@@ -267,7 +315,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", nargs="+", choices=tests, default=["T0a", "T0b"])
     opts = parser.parse_args()
-    if any(test not in ("T0a", "T0b") for test in opts.test):
+    if any(test not in ("T0a", "T0b", "T5") for test in opts.test):
         assert torch.version.hip and torch.cuda.is_available(), "GPU tests require ROCm"
         arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
         assert arch == "gfx950", arch

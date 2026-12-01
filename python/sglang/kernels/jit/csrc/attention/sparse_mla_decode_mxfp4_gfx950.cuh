@@ -24,8 +24,9 @@
 //
 // Sparse MLA decode on gfx950 over native MXFP4 rows: 256 packed E2M1 bytes
 // (low nibble first), 16 E8M0 scales (one per 32 channels), 64 BF16 RoPE values.
-// Q NoPE is MXFP8. QK NoPE uses mixed FP4/FP8 scaled MFMA; RoPE and PV retain
-// the BF16 path of sparse_mla_decode_gfx950.cuh (itself ported from aiter 285579b62).
+// Quantize BF16 Q NoPE into MXFP8 in the decode prologue. QK NoPE uses
+// mixed FP4/FP8 scaled MFMA; RoPE and PV retain the BF16 path of
+// sparse_mla_decode_gfx950.cuh (itself ported from aiter 285579b62).
 // The split-K and DCP contracts (valid prefix, natural-log LSE) are unchanged.
 // opus comes from aiter's headers (extra_dependencies=["aiter"]).
 
@@ -40,6 +41,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -97,8 +99,6 @@ struct Traits16mx8_32nx1 {
   static constexpr int GEMM1_E_N = SLICE_D / W_N;
   static constexpr int GEMM1_E_K = KV_TILE_SIZE / W_K_ROPE;
 
-  static constexpr int VEC_Q_NOPE = 16;
-  static constexpr int VEC_Q_ROPE = 8;
   static constexpr int VEC_KV_NOPE = 16;
   static constexpr int VEC_KV_ROPE = 8;
   static constexpr int VEC_TR_V = 4;
@@ -150,25 +150,21 @@ static_assert(Traits::D_NOPE_BYTES == kNopeBytes && Traits::smem_k_nope_bytes ==
 static_assert(Traits::kv_buffer_load_insts == 2 && Traits::k_nope_ds_read_insts == 2);
 
 struct Kargs {
-  const void* __restrict__ q_nope;      // [R, H, 512] fp8 e4m3, dense heads
-  const void* __restrict__ q_scale;     // [R, H, 16] E8M0
-  const void* __restrict__ q_rope;      // [R, H, 64] bf16, dense heads
+  const bf16_t* __restrict__ q_nope;     // [R, H, 512] bf16, unit dim stride
+  const bf16_t* __restrict__ q_rope;     // [R, H, 64] bf16, unit dim stride
   const uint8_t* __restrict__ kv;       // [N, 400] MXFP4 rows
   const int* __restrict__ indices;      // [R, topk] slots; row r reads its first topk_length[r]
   const int* __restrict__ topk_length;  // [R]
-  void* __restrict__ out;               // [R, H, 512] bf16, unsplit rows
-  void* __restrict__ lse;               // [R, H] fp32 natural log, unsplit rows
-  void* __restrict__ o_accum;           // [R * S, H, 512] fp32, split rows
-  void* __restrict__ lse_accum;         // [R * S, H] fp32, split rows
+  void* __restrict__ out;               // [R, H, 512] bf16 or [R * S, H, 512] fp32
+  void* __restrict__ lse;               // [R * S, H] fp32 natural log
   int H;
   int total_tokens;
   int kv_stride_b;
   int kv_range_b;
   int topk;
   int num_splits;
-  int stride_q_nope_b;
-  int stride_q_scale_b;
-  int stride_q_rope_b;
+  int64_t stride_q_nope_r, stride_q_nope_h;  // element strides
+  int64_t stride_q_rope_r, stride_q_rope_h;
   int stride_o_b;
   float softmax_scale;
 };
@@ -267,66 +263,87 @@ __device__ inline void sched_compute_qk() {
   });
 }
 
-template <class T>
-__device__ inline auto make_layout_q_nope(int warp_id, int lane_id) {
-  constexpr auto q_block_shape = opus::make_tuple(
-      opus::number<T::GEMM0_E_M>{},
-      opus::number<T::T_M>{},
-      opus::number<T::W_M>{},
-      opus::number<T::D_NOPE_SIZE / T::W_K_NOPE>{},
-      opus::number<T::W_M * T::W_K_NOPE / T::WARP_SIZE / T::VEC_Q_NOPE>{},
-      opus::number<T::WARP_SIZE / T::W_M>{},
-      opus::number<T::VEC_Q_NOPE>{});
-
-  constexpr auto q_block_dim = opus::make_tuple(
-      opus::make_tuple(opus::y_dim{}, opus::p_dim{}, opus::p_dim{}),
-      opus::make_tuple(opus::y_dim{}, opus::y_dim{}, opus::p_dim{}, opus::y_dim{}));
-
-  return opus::make_layout(
-      q_block_shape,
-      opus::unfold_x_stride(q_block_dim, q_block_shape, opus::tuple{opus::number<T::D_NOPE_SIZE>{}, 1_I}),
-      opus::unfold_p_coord(q_block_dim, opus::tuple{warp_id, lane_id % T::W_M, lane_id / T::W_M}));
+// run_fused_q validates the base and row/head alignment for both Q inputs.
+__device__ __forceinline__ opus::vector_t<bf16_t, 8> load_q8(const bf16_t* p) {
+  return std::bit_cast<opus::vector_t<bf16_t, 8>>(*reinterpret_cast<const uint4*>(p));
 }
 
-template <class T>
-__device__ inline auto make_layout_q_rope(int warp_id, int lane_id) {
-  constexpr auto q_block_shape = opus::make_tuple(
-      opus::number<T::GEMM0_E_M>{},
-      opus::number<T::T_M>{},
-      opus::number<T::W_M>{},
-      opus::number<T::GEMM0_ROPE_E_K>{},
-      opus::number<T::WARP_SIZE / T::W_M>{},
-      opus::number<T::VEC_Q_ROPE>{});
-
-  constexpr auto q_block_dim = opus::make_tuple(
-      opus::make_tuple(opus::y_dim{}, opus::p_dim{}, opus::p_dim{}),
-      opus::make_tuple(opus::y_dim{}, opus::p_dim{}, opus::y_dim{}));
-
-  return opus::make_layout(
-      q_block_shape,
-      opus::unfold_x_stride(q_block_dim, q_block_shape, opus::tuple{opus::number<T::D_ROPE_SIZE>{}, 1_I}),
-      opus::unfold_p_coord(q_block_dim, opus::tuple{warp_id, lane_id % T::W_M, lane_id / T::W_M}));
+__device__ __forceinline__ unsigned q_e8m0(float amax) {
+  // For finite BF16 input this ratio is positive, finite and normal. The
+  // mantissa test implements ceil(log2(ratio)), including exact powers of two.
+  const float ratio = fmaxf(amax, 1e-30f) * (1.0f / 448.0f);
+  const unsigned bits = std::bit_cast<unsigned>(ratio);
+  const unsigned e8m0 = (bits >> 23) + ((bits & 0x7fffff) != 0);
+  return e8m0 < 254u ? e8m0 : 254u;  // biased clamp to [-127, 127]
 }
 
-template <class T>
-__device__ inline auto make_layout_q_mxscl(int warp_id, int lane_id) {
-  constexpr int blocks_per_step = T::W_K_NOPE / 32;
-  constexpr auto q_block_shape = opus::make_tuple(
-      opus::number<T::T_M>{},
-      opus::number<T::W_M>{},
-      opus::number<blocks_per_step>{},
-      opus::number<T::GEMM0_NOPE_E_K>{});
+template <class T, class VQN, class VQR>
+__device__ __forceinline__ int load_fused_q(
+    Kargs kargs, int row, int warp_id, int lane, VQN& v_nope, VQR& v_rope) {
+  using namespace opus;
+  using Words = vector_t<unsigned, 8>;
+  using NopeStep = vector_t<typename T::D_NOPE, 32>;
+  using RopeStep = vector_t<bf16_t, 8>;
+  static_assert(T::W_M == 16 && T::W_K_NOPE == 128 && T::W_K_ROPE == 32);
+  static_assert(T::GEMM0_NOPE_E_K == 4 && T::GEMM0_ROPE_E_K == 2);
+  // No Q loads for inactive head groups, but every wave still moves KV and
+  // participates in all CTA barriers. This branch is wave-uniform.
+  if (warp_id >= kargs.H / 16) {
+    clear(v_nope);
+    clear(v_rope);
+    return 0x7f7f7f7f;
+  }
+  const int h = warp_id * 16 + lane % 16;
+  const int g = lane / 16;
+  const bf16_t* nope = kargs.q_nope + row * kargs.stride_q_nope_r + h * kargs.stride_q_nope_h;
+  const bf16_t* rope = kargs.q_rope + row * kargs.stride_q_rope_r + h * kargs.stride_q_rope_h;
+  auto* rope_steps = reinterpret_cast<RopeStep*>(&v_rope);
+  rope_steps[0] = load_q8(rope + g * 8);
+  rope_steps[1] = load_q8(rope + 32 + g * 8);
 
-  constexpr auto q_block_dim = opus::make_tuple(
-      opus::make_tuple(opus::p_dim{}, opus::p_dim{}), opus::make_tuple(opus::p_dim{}), opus::make_tuple(opus::y_dim{}));
-
-  return opus::make_layout(
-      q_block_shape,
-      opus::unfold_x_stride(
-          q_block_dim,
-          q_block_shape,
-          opus::tuple{opus::number<T::D_SCALE_SIZE>{}, 1_I, opus::number<blocks_per_step>{}}),
-      opus::unfold_p_coord(q_block_dim, opus::tuple{warp_id, lane_id % T::W_M, lane_id / T::W_M}));
+  unsigned scale_q = 0;
+  auto* nope_steps = reinterpret_cast<NopeStep*>(&v_nope);
+  static_for<T::GEMM0_NOPE_E_K>([&](auto step) {
+    constexpr int k = step.value;
+    Words packed;
+    unsigned e[2];
+    static_for<2>([&](auto half) {
+      // Pinned make_layout_q_nope: per K-step, each lane owns two 16-value
+      // segments, separated by 64. A 32-value block pairs lane g with g^1.
+      constexpr int j = half.value;
+      const bf16_t* p = nope + k * 128 + g * 16 + j * 64;
+      const auto a = load_q8(p);
+      const auto b = load_q8(p + 8);
+      float amax = 0.0f;
+      static_for<8>([&](auto i) {
+        amax = fmaxf(amax, fabsf(static_cast<float>(a[i.value])));
+        amax = fmaxf(amax, fabsf(static_cast<float>(b[i.value])));
+      });
+      const unsigned abits = std::bit_cast<unsigned>(amax);
+      const auto pair = __builtin_amdgcn_permlane16_swap(abits, abits, false, true);
+      e[j] = q_e8m0(fmaxf(std::bit_cast<float>(pair[0]), std::bit_cast<float>(pair[1])));
+      const float inv = __builtin_amdgcn_exp2f(127.0f - static_cast<float>(e[j]));
+      static_for<2>([&](auto word) {
+        constexpr int i = word.value * 4;
+        const auto pack4 = [&](auto v) {
+          const int lo = __builtin_amdgcn_cvt_pk_fp8_f32(
+              static_cast<float>(v[i]) * inv, static_cast<float>(v[i + 1]) * inv, 0, false);
+          return __builtin_amdgcn_cvt_pk_fp8_f32(
+              static_cast<float>(v[i + 2]) * inv, static_cast<float>(v[i + 3]) * inv, lo, true);
+        };
+        packed[4 * j + word.value] = pack4(a);
+        packed[4 * j + 2 + word.value] = pack4(b);
+      });
+    });
+    nope_steps[k] = std::bit_cast<NopeStep>(packed);
+    // Pinned make_layout_q_mxscl: lane group g supplies block g, not
+    // necessarily the block it quantized. Select/gather from groups 0,2,1,3
+    // respectively. MFMA step k consumes byte k of this packed word.
+    const int src = lane % 16 + 16 * ((g % 2) * 2 + g / 2);
+    const unsigned own = (g & 1) ? e[1] : e[0];
+    scale_q |= static_cast<unsigned>(__builtin_amdgcn_ds_bpermute(src * 4, own)) << (k * 8);
+  });
+  return std::bit_cast<int>(scale_q);
 }
 
 template <typename T>
@@ -780,6 +797,7 @@ __device__ inline int kv_slot_in_tile(int warp_id, int lane_id) {
 template <class Traits, class VQN, class VQR, class VO>
 __device__ void mla_decode_le2_tiles(
     Kargs kargs,
+    int row,
     int page_idx_begin,
     int valid_kv_len,
     int tile_begin,
@@ -788,7 +806,6 @@ __device__ void mla_decode_le2_tiles(
     char* smem_kv_scale,
     VQN& v_q_nope,
     VQR& v_q_rope,
-    int scale_q,
     VO& v_o,
     typename Traits::D_ACC& m_row,
     typename Traits::D_ACC& l_row,
@@ -927,14 +944,20 @@ __device__ void mla_decode_le2_tiles(
     }
   };
 
-  for (int tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
-    const int kv_page = load_kv_page(tile_idx);
+  auto async_load_kv = [&](int kv_page) {
     async_load<T::VEC_KV_NOPE>(g_k_nope, s_k_nope.ptr, u_gk_nope + kv_nope_offset(kv_page), u_sk_nope);
     if (warp_id < 4) {
       async_load<T::VEC_KV_ROPE>(g_k_rope, s_k_rope.ptr, u_gk_rope + kv_rope_offset(kv_page), u_sk_rope);
     } else {
       async_load<4>(g_kv_scale, s_k_mxscl.ptr, u_gk_mxscl + kv_page * kargs.kv_stride_b, u_sk_mxscl);
     }
+  };
+  async_load_kv(load_kv_page(tile_begin));
+  __builtin_amdgcn_sched_barrier(0);
+  const int scale_q = load_fused_q<T>(kargs, row, warp_id, lane_id, v_q_nope, v_q_rope);
+  // Do not count Q's bpermutes in any of the KV-only LDS wait thresholds.
+  s_waitcnt_lgkmcnt(0_I);
+  for (int tile_idx = tile_begin; tile_idx < tile_end; ++tile_idx) {
     s_waitcnt_vmcnt(0_I);
     __builtin_amdgcn_s_barrier();
 
@@ -975,12 +998,14 @@ __device__ void mla_decode_le2_tiles(
     __builtin_amdgcn_sched_barrier(0);
     compute_pv(v_p, v_v, v_o_slices);
     __builtin_amdgcn_s_barrier();
+    if (tile_idx + 1 < tile_end) async_load_kv(load_kv_page(tile_idx + 1));
   }
 }
 
 template <class Traits, bool OddTail, class VQN, class VQR, class VO>
 __device__ void mla_decode_pipelined(
     Kargs kargs,
+    int row,
     int page_idx_begin,
     int valid_kv_len,
     int tile_begin,
@@ -989,7 +1014,6 @@ __device__ void mla_decode_pipelined(
     char* smem_kv_scale,
     VQN& v_q_nope,
     VQR& v_q_rope,
-    int scale_q,
     VO& v_o,
     typename Traits::D_ACC& m_row,
     typename Traits::D_ACC& l_row,
@@ -1173,6 +1197,9 @@ __device__ void mla_decode_pipelined(
   // Prologue
   kv_page[2] = load_kv_page(tile_begin);
   async_load_kv(0_I, kv_page[2]);
+  __builtin_amdgcn_sched_barrier(0);
+  const int scale_q = load_fused_q<T>(kargs, row, warp_id, lane_id, v_q_nope, v_q_rope);
+  // Drain prologue Q and KV traffic before the counted waits for later KV tiles.
   __builtin_amdgcn_s_waitcnt(0);
   __builtin_amdgcn_sched_barrier(0);
   __builtin_amdgcn_s_barrier();
@@ -1677,10 +1704,6 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
   using D_ACC = typename T::D_ACC;
   using D_OUT = typename T::D_OUT;
 
-  int lane_id = thread_id_x() % T::WARP_SIZE;
-  asm volatile("" : "+v"(lane_id));
-  const int warp_id = __builtin_amdgcn_readfirstlane(thread_id_x() / T::WARP_SIZE);
-
   // Split `split` of the row's first topk_length keys, whole 32-key tiles per split.
   const int num_keys = min(max(kargs.topk_length[row], 0), kargs.topk);
   const int split_keys = ceil_div(ceil_div(num_keys, T::KV_TILE_SIZE), kargs.num_splits) * T::KV_TILE_SIZE;
@@ -1690,25 +1713,8 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
   const int slot = kargs.num_splits > 1 ? row * kargs.num_splits + split : -1;
   const int nhead = kargs.H;
 
-  auto g_q_nope = make_gmem(
-      reinterpret_cast<const D_NOPE*>(kargs.q_nope) + row * kargs.stride_q_nope_b,
-      kargs.stride_q_nope_b * sizeof(D_NOPE));
-  auto g_q_rope = make_gmem(
-      reinterpret_cast<const D_ROPE*>(kargs.q_rope) + row * kargs.stride_q_rope_b,
-      kargs.stride_q_rope_b * sizeof(D_ROPE));
-  auto g_q_scale = make_gmem(
-      reinterpret_cast<const D_NOPE*>(kargs.q_scale) + row * kargs.stride_q_scale_b,
-      kargs.stride_q_scale_b * sizeof(D_NOPE));
-
-  auto u_q_nope = make_layout_q_nope<T>(warp_id, lane_id);
-  auto v_q_nope = load<T::VEC_Q_NOPE>(g_q_nope, u_q_nope);
-
-  auto u_q_rope = make_layout_q_rope<T>(warp_id, lane_id);
-  auto v_q_rope = load<T::VEC_Q_ROPE>(g_q_rope, u_q_rope);
-
-  auto u_q_mxscl = make_layout_q_mxscl<T>(warp_id, lane_id);
-  auto v_q_mxscl = load<1>(g_q_scale, u_q_mxscl);
-  int scale_q = reinterpret_cast<int&>(v_q_mxscl);
+  vector_t<D_NOPE, T::D_NOPE_SIZE / 4> v_q_nope;
+  vector_t<D_ROPE, T::D_ROPE_SIZE / 4> v_q_rope;
 
   vector_t<D_ACC, T::Q_TILE_SIZE * T::D_NOPE_SIZE / (T::T_N * T::WARP_SIZE)> v_o;
   clear(v_o);
@@ -1721,6 +1727,7 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
   } else if (num_kv_tiles <= 2) {
     mla_decode_le2_tiles<Traits>(
         kargs,
+        row,
         page_idx_begin,
         valid_kv_len,
         0,
@@ -1729,7 +1736,6 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
         smem_kv_scale,
         v_q_nope,
         v_q_rope,
-        scale_q,
         v_o,
         m_row,
         l_row,
@@ -1737,6 +1743,7 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
   } else if (num_kv_tiles & 1) {
     mla_decode_pipelined<Traits, true>(
         kargs,
+        row,
         page_idx_begin,
         valid_kv_len,
         0,
@@ -1745,7 +1752,6 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
         smem_kv_scale,
         v_q_nope,
         v_q_rope,
-        scale_q,
         v_o,
         m_row,
         l_row,
@@ -1753,6 +1759,7 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
   } else {
     mla_decode_pipelined<Traits, false>(
         kargs,
+        row,
         page_idx_begin,
         valid_kv_len,
         0,
@@ -1761,7 +1768,6 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
         smem_kv_scale,
         v_q_nope,
         v_q_rope,
-        scale_q,
         v_o,
         m_row,
         l_row,
@@ -1791,12 +1797,12 @@ mla_decode_one_work(Kargs kargs, int row, int split, char* smem_kv, char* smem_k
     }
   } else {
     auto g_oa =
-        make_gmem(reinterpret_cast<D_ACC*>(kargs.o_accum) + slot * kargs.stride_o_b, kargs.stride_o_b * sizeof(D_ACC));
+        make_gmem(reinterpret_cast<D_ACC*>(kargs.out) + slot * kargs.stride_o_b, kargs.stride_o_b * sizeof(D_ACC));
     auto u_oa = make_layout_o<T>(warp_id_o, lane_id_o, T::D_NOPE_SIZE);
     store<T::VEC_O>(g_oa, v_o, u_oa);
 
     if (lane_id_o < T::W_M) {
-      auto g_lse = make_gmem(reinterpret_cast<D_ACC*>(kargs.lse_accum) + slot * nhead, nhead * sizeof(D_ACC));
+      auto g_lse = make_gmem(reinterpret_cast<D_ACC*>(kargs.lse) + slot * nhead, nhead * sizeof(D_ACC));
       const D_ACC lse =
           (l_row > D_ACC(0.0f)) ? ((m_row + log2f(l_row)) * INV_LOG2_E) : opus::numeric_limits<D_ACC>::lowest();
       g_lse.store(lse, warp_id_o * T::Q_TILE_SIZE + lane_id_o);
@@ -1834,28 +1840,36 @@ __global__ void sparse_mla_decode_kernel(Kargs) {}
 namespace sglang {
 
 struct SparseMlaDecodeMxfp4Gfx950Kernel {
-  static void
-  run(const tvm::ffi::TensorView q_nope,       // [R, H, 512] fp8 e4m3fn
-      const tvm::ffi::TensorView q_scale,      // [R, H, 16] uint8 E8M0
-      const tvm::ffi::TensorView q_rope,       // [R, H, 64] bf16, dense heads
+  static void run_fused_q(
+      const tvm::ffi::TensorView q_nope,       // [R, H, 512] bf16
+      const tvm::ffi::TensorView q_rope,       // [R, H, 64] bf16
       const tvm::ffi::TensorView kv,           // [N, 400] uint8
       const tvm::ffi::TensorView indices,      // [R, topk] int32
-      const tvm::ffi::TensorView topk_length,  // [R] int32
-      const tvm::ffi::TensorView o_accum,      // [R * S, H, 512] fp32 (S > 1)
-      const tvm::ffi::TensorView lse_accum,    // [R * S, H] fp32 (S > 1)
-      const tvm::ffi::TensorView out,          // [R, H, 512] bf16
-      const tvm::ffi::TensorView lse,          // [R, H] fp32
+      const tvm::ffi::TensorView topk_length,  // [>=R] int32
+      const tvm::ffi::TensorView out,          // [R, H, 512] bf16 or [R*S, H, 512] fp32
+      const tvm::ffi::TensorView lse,          // [R, H] or [R*S, H] fp32
       const double sm_scale,
       const int64_t num_splits) {
     using namespace host;
     using namespace sparse_mla_decode_mxfp4_gfx950;
+    constexpr DLDataType bf16{kDLBfloat, 16, 1};
+    RuntimeCheck(
+        q_nope.ndim() == 3 && q_rope.ndim() == 3 && q_nope.dtype() == bf16 && q_rope.dtype() == bf16,
+        "q_nope and q_rope must be 3D BF16 tensors");
     const int64_t R = q_nope.size(0);
     const int64_t H = q_nope.size(1);
-    // The kernel's Q and output layouts hard-code dense heads (512 / 64 / 16); only rows stride.
-    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1 && q_nope.stride(1) == 512, "q_nope [R, H, 512] dense");
-    RuntimeCheck(q_scale.stride(1) == 16 && q_scale.stride(0) == H * 16, "q_scale [R, H, 16] dense");
+    RuntimeCheck(q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [R, H, 512] unit dim stride");
     RuntimeCheck(
-        q_rope.size(2) == 64 && q_rope.stride(2) == 1 && q_rope.stride(1) == 64, "q_rope [R, H, 64] dense heads");
+        q_rope.size(0) == R && q_rope.size(1) == H && q_rope.size(2) == 64 && q_rope.stride(2) == 1,
+        "q_rope [R, H, 64] unit dim stride");
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(q_nope.data_ptr()) % 16 == 0 && q_nope.stride(0) % 8 == 0 &&
+            q_nope.stride(1) % 8 == 0,
+        "q_nope requires a 16-byte aligned base and row/head strides divisible by 8");
+    RuntimeCheck(
+        reinterpret_cast<uintptr_t>(q_rope.data_ptr()) % 16 == 0 && q_rope.stride(0) % 8 == 0 &&
+            q_rope.stride(1) % 8 == 0,
+        "q_rope requires a 16-byte aligned base and row/head strides divisible by 8");
     RuntimeCheck(kv.ndim() == 2 && kv.size(-1) == kRowBytes && kv.stride(-1) == 1, "kv [N, 400] unit byte columns");
     const int64_t stride = kv.stride(0);
     const int64_t n = kv.size(0);
@@ -1868,32 +1882,39 @@ struct SparseMlaDecodeMxfp4Gfx950Kernel {
     const int64_t kv_range = n == 0 ? 0 : (n - 1) * stride + kRowBytes;
     RuntimeCheck(
         indices.size(0) == R && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices [R, topk]");
-    RuntimeCheck(topk_length.size(0) >= R, "topk_length [R]");
-    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(topk_length.size(0) >= R, "topk_length [>=R]");
     RuntimeCheck(H > 0 && H % 16 == 0 && H <= 128, "H a multiple of 16, at most 128 (8 waves x 16)");
     RuntimeCheck(num_splits >= 1 && (num_splits & (num_splits - 1)) == 0, "num_splits a power of two");
+    constexpr DLDataType fp32{kDLFloat, 32, 1};
+    RuntimeCheck(
+        out.ndim() == 3 && out.size(1) == H && out.size(2) == 512 && out.size(0) / num_splits == R &&
+            out.size(0) % num_splits == 0 && out.dtype() == (num_splits > 1 ? fp32 : bf16) &&
+            out.stride(0) == H * 512 && out.stride(1) == 512 && out.stride(2) == 1,
+        "out must be dense [R, H, 512] BF16 or [R*S, H, 512] FP32 for split-K");
+    RuntimeCheck(
+        lse.ndim() == 2 && lse.size(0) == out.size(0) && lse.size(1) == H && lse.dtype() == fp32 &&
+            lse.stride(0) == H && lse.stride(1) == 1,
+        "lse must be dense FP32 [R*S, H]");
     if (R == 0) return;
 
     Kargs kargs{};
-    kargs.q_nope = q_nope.data_ptr();
-    kargs.q_scale = q_scale.data_ptr();
-    kargs.q_rope = q_rope.data_ptr();
+    kargs.q_nope = static_cast<const sparse_mla_decode_mxfp4_gfx950::bf16_t*>(q_nope.data_ptr());
+    kargs.q_rope = static_cast<const sparse_mla_decode_mxfp4_gfx950::bf16_t*>(q_rope.data_ptr());
     kargs.kv = static_cast<const uint8_t*>(kv.data_ptr());
     kargs.indices = static_cast<const int*>(indices.data_ptr());
     kargs.topk_length = static_cast<const int*>(topk_length.data_ptr());
     kargs.out = out.data_ptr();
     kargs.lse = lse.data_ptr();
-    kargs.o_accum = o_accum.data_ptr();
-    kargs.lse_accum = lse_accum.data_ptr();
     kargs.H = static_cast<int>(H);
     kargs.total_tokens = static_cast<int>(n);
     kargs.kv_stride_b = static_cast<int>(stride);
     kargs.kv_range_b = static_cast<int>(kv_range);
     kargs.topk = static_cast<int>(indices.size(1));
     kargs.num_splits = static_cast<int>(num_splits);
-    kargs.stride_q_nope_b = static_cast<int>(q_nope.stride(0));
-    kargs.stride_q_scale_b = static_cast<int>(q_scale.stride(0));
-    kargs.stride_q_rope_b = static_cast<int>(q_rope.stride(0));
+    kargs.stride_q_nope_r = q_nope.stride(0);
+    kargs.stride_q_nope_h = q_nope.stride(1);
+    kargs.stride_q_rope_r = q_rope.stride(0);
+    kargs.stride_q_rope_h = q_rope.stride(1);
     kargs.stride_o_b = static_cast<int>(out.stride(0));
     kargs.softmax_scale = static_cast<float>(sm_scale);
     LaunchKernel(static_cast<uint32_t>(R * num_splits), Traits::BLOCK_SIZE, q_nope.device())(

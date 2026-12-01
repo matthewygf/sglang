@@ -536,6 +536,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
+        self._accept_bcast_buf: Optional[torch.Tensor] = None
+        self._proposal_bcast_buf: Optional[torch.Tensor] = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
@@ -1930,9 +1932,32 @@ class DFlashWorkerV2(BaseSpecWorker):
         # complete draw. Sync its realized conditional q along with the tokens;
         # broadcasting coins alone would still rely on identical rank-local logits.
         candidate_ids, q_rows = self._selector_sample
-        tokens, candidate_ids, q_rows = (
-            group.broadcast(t.contiguous(), src=0) for t in (tokens, candidate_ids, q_rows)
-        )
+        tensors = tuple(t.contiguous() for t in (tokens, candidate_ids, q_rows))
+        ranges = []
+        total_bytes = 0
+        for t in tensors:
+            start = (total_bytes + 7) // 8 * 8
+            total_bytes = start + t.numel() * t.element_size()
+            ranges.append((start, total_bytes))
+
+        buf = self._proposal_bcast_buf
+        if buf is None or buf.numel() < total_bytes or buf.device != tokens.device:
+            buf = torch.empty(total_bytes, dtype=torch.uint8, device=tokens.device)
+            self._proposal_bcast_buf = buf
+        views = []
+        prev_end = 0
+        for t, (start, end) in zip(tensors, ranges):
+            if start != prev_end:
+                buf[prev_end:start].zero_()
+            # Reinterpret the byte slice so the copy preserves the original bits.
+            view = buf[start:end].view(t.dtype).view(t.shape)
+            view.copy_(t)
+            views.append(view)
+            prev_end = end
+        group.broadcast(buf[:total_bytes], src=0)
+        for t, view in zip(tensors, views):
+            t.copy_(view)
+        tokens, candidate_ids, q_rows = tensors
         self._selector_sample = (candidate_ids, q_rows)
         return tokens
 
@@ -2848,8 +2873,24 @@ class DFlashWorkerV2(BaseSpecWorker):
             if self._sampled_block_tp_group is not None:
                 # The sampled accept is outside the target graph, too. Every rank
                 # commits rank 0's decision before ReplaySSM and draft KV updates.
-                for values in (accept_len, bonus, cap_trim_lens):
-                    self._sampled_block_tp_group.broadcast(values, src=0)
+                # Uncapped verification produces zero trim on every rank.
+                pack_rows = 2 if cutoff_verify_lens is None else 3
+                count = pack_rows * bs
+                buf = self._accept_bcast_buf
+                if buf is None or buf.numel() < count or buf.device != accept_len.device:
+                    buf = torch.empty(count, dtype=torch.int64, device=accept_len.device)
+                    self._accept_bcast_buf = buf
+                # A flat prefix keeps the broadcast contiguous even below capacity.
+                packed = buf[:count].view(pack_rows, bs)
+                packed[0].copy_(accept_len)  # copy_ casts to int64 in place.
+                packed[1].copy_(bonus)
+                if cutoff_verify_lens is not None:
+                    packed[2].copy_(cap_trim_lens)
+                self._sampled_block_tp_group.broadcast(packed, src=0)
+                accept_len.copy_(packed[0])
+                bonus.copy_(packed[1])
+                if cutoff_verify_lens is not None:
+                    cap_trim_lens.copy_(packed[2])
             else:
                 self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
                 self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)

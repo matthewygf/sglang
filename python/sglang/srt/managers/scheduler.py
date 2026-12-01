@@ -1855,14 +1855,7 @@ class Scheduler(
             _is_hip
             and get_exec().kernel.enable_amd_monokernel
             and architectures
-            and (
-                is_muse_spark_architecture(architectures[0])
-                or (
-                    architectures[0] == "KimiK31ForConditionalGeneration"
-                    and self.spec_algorithm.is_dflash()
-                    and get_model().kv_cache_dtype == "mxfp4"
-                )
-            )
+            and is_muse_spark_architecture(architectures[0])
         )
 
     def init_overlap(self):

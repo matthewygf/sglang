@@ -397,11 +397,12 @@ def _sparse_mla_block_k(kv: torch.Tensor) -> int:
     )
 
 
-def _scaled_kv_block_k(kv: torch.Tensor, kv_scaled: bool) -> int:
-    # gfx950 with scaled-FP8 (fp8_ds_mla) KV: 64-key tiles spill scratch, 32-key tiles
-    # do not (1.4-2.1x faster at 8-384 rows, measured on MI350X, K3.1).
+def _scaled_kv_block_k(
+    kv: torch.Tensor, kv_scaled: bool, kv_mxfp4: bool = False
+) -> int:
+    # Limit register pressure for packed MXFP4 and scaled-FP8 KV on gfx950.
     block_k = _sparse_mla_block_k(kv)
-    if kv_scaled and is_gfx95_supported():
+    if (kv_scaled or kv_mxfp4) and is_gfx95_supported():
         return min(block_k, 32)
     return block_k
 
@@ -1770,7 +1771,7 @@ def _triton_sparse_mla_fwd_splitk(
     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
 
     BLOCK_H = H if decode_tuned else 16
-    BLOCK_K = _scaled_kv_block_k(kv, kv_scaled)
+    BLOCK_K = _scaled_kv_block_k(kv, kv_scaled, kv_mxfp4=kv_mxfp4)
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
     num_cu = _cu_count(q_nope.device)
@@ -2001,8 +2002,9 @@ def _triton_sparse_mla_fwd_splitk(
 # ---------------------------------------------------------------------------
 
 
-# 16..512 verify rows take the gfx950 HIP split-K (faster on MI355X); fewer stay on Triton split-K
+# FP8 keeps Triton split-K below 16 rows; opt-in MXFP4 uses HIP from row 1.
 _HIP_SPLIT_MIN_ROWS = 16
+_MXFP4_HIP_SPLIT_MIN_ROWS = 1
 _HIP_SPLIT_MAX_ROWS = 512
 
 
@@ -2121,14 +2123,12 @@ def triton_sparse_mla_fwd(
             )
     if (
         kv_mxfp4
-        and _HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
+        and _MXFP4_HIP_SPLIT_MIN_ROWS <= seq <= _HIP_SPLIT_MAX_ROWS
         and os.environ.get("SGLANG_MXFP4_NATIVE_PREFILL_GFX950") == "1"
         and is_gfx95_supported()
     ):
-        from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_gfx950 import (
-            sparse_mla_decode_splits,
-        )
         from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+            sparse_mla_mxfp4_decode_splits,
             sparse_mla_split_mxfp4_gfx950,
             supports_sparse_mla_prefill_mxfp4_gfx950,
         )
@@ -2140,7 +2140,7 @@ def triton_sparse_mla_fwd(
                 kv,
                 indices,
                 sm_scale,
-                sparse_mla_decode_splits(seq),
+                sparse_mla_mxfp4_decode_splits(seq, topk),
                 d_v=d_v,
                 return_lse=return_lse,
             )

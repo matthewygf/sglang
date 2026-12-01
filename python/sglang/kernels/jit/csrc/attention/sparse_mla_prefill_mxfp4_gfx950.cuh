@@ -1,6 +1,6 @@
 // gfx950 DSA sparse MLA prefill with 400-byte MXFP4 KV rows:
 // [256 packed E2M1 NoPE bytes | 16 E8M0 scales | 64 BF16 RoPE values].
-// The CTA, softmax, DMA schedule and split output layout match the FP8 prefill kernel.
+// The CTA, softmax, double buffering and split output layout match the MXFP4 baseline.
 #pragma once
 
 #include "sparse_mla_prefill_gfx950.cuh"
@@ -35,6 +35,13 @@ constexpr int kRopeOff = 272;
 constexpr int kRowChunks = 25;
 constexpr int kTileBytes = kKeys * kRow;
 static_assert(kRowChunks * 16 == kRow && kKeys == 32 && kWaves == 4 && kStages == 2);
+static_assert(kRowsPerWave == 8 && 2 * kRowChunks <= 64);
+
+SGL_DEVICE uint32_t pack_bf16x2(float lo, float hi) {
+  uint32_t r;
+  asm("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(r) : "v"(lo), "v"(hi));
+  return r;
+}
 
 SGL_DEVICE float e8m0(uint32_t scales, int blk) {
   return __uint_as_float(((scales >> (8 * blk)) & 0xffu) << 23);
@@ -49,7 +56,7 @@ SGL_DEVICE bf16x8 cvt_fp4(uint32_t v, float scale) {
 }
 
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
-// LDS DMA (lanes 0..24 move one 16-B chunk each), addressed from wave-uniform indices.
+// LDS DMA (lanes 0..49 move one 16-B chunk each, two adjacent rows per instruction).
 template <bool kSplit>
 __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(const Params p, uint32_t kv_stride_b) {
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
@@ -105,29 +112,31 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
     const int v = idx_row[min(k, p.topk - 1)];
     return k < p.topk ? v : -1;
   };
-  // Invalid rows read through an empty descriptor: out-of-range buffer loads return zeros.
+  // Invalid rows use out-of-range offsets: the raw buffer load writes zeros to LDS.
   const __amdgpu_buffer_rsrc_t rsrc_kv =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, static_cast<int>(p.kv_bytes), kBufferConfig);
-  const __amdgpu_buffer_rsrc_t rsrc_none =
-      __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(p.kv), 0, 0, kBufferConfig);
   auto issue_kv = [&](int stage, int vidx) {
     // Check bounds at use, not on the prefetched VMEM result.
     if (l < kRowsPerWave)
       s_mask[stage][kRowsPerWave * w + l] = static_cast<uint32_t>(vidx) < kv_rows ? 0.0f : -INFINITY;
-    if (l < kRowChunks) {
+    if (l < 2 * kRowChunks) {
+      const bool second = l >= kRowChunks;
+      const int vec_in_row = l - (second ? kRowChunks : 0);
 #pragma unroll
-      for (int r = 0; r < kRowsPerWave; ++r) {
-        const uint32_t id = __builtin_amdgcn_readlane(vidx, r);
-        auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][(kRowsPerWave * w + r) * kRow];
-        if (id < kv_rows)
-          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_kv, dst, 16, l * 16, id * kv_stride_b, 0, 0);
-        else
-          __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_none, dst, 16, l * 16, 0, 0, 0);
+      for (int pair = 0; pair < kRowsPerWave / 2; ++pair) {
+        const uint32_t id0 = __builtin_amdgcn_readlane(vidx, 2 * pair);
+        const uint32_t id1 = __builtin_amdgcn_readlane(vidx, 2 * pair + 1);
+        const uint32_t id = second ? id1 : id0;
+        // Both rows share one descriptor, even when only one row is valid.
+        const uint32_t voff = id < kv_rows ? id * kv_stride_b + vec_in_row * 16 : p.kv_bytes;
+        auto* dst = (__attribute__((address_space(3))) void*)&s_kv[stage][(kRowsPerWave * w + 2 * pair) * kRow];
+        // The hardware adds l * 16 to dst, so lane 25 starts the second row at +400 B.
+        __builtin_amdgcn_raw_ptr_buffer_load_lds(rsrc_kv, dst, 16, voff, 0, 0, 0);
       }
     }
   };
 
-  // VMEM order per iteration i: 8 DMAs of tile i+S-1, then the index load of tile i+2S-1.
+  // VMEM order per iteration i: 4 DMAs of tile i+S-1, then the index load of tile i+2S-1.
   // vq[r] = indices of tile j+S-1+r at the top of iteration j, so the indices a DMA needs
   // were loaded before the DMAs of the tile we wait for.
   int vq[kStages];
@@ -156,7 +165,8 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
 
   for (int j = 0; j < ntiles; ++j) {
     const int stage = j % kStages;
-    // Tile j's DMAs must have landed; only one index load was issued after them.
+    // Drain tile j's DMAs; vmcnt(1) can leave only the newest index load outstanding.
+    // The prologue issues two index loads after tile 0, so this also waits for the older one.
     asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
     lds_barrier();  // tile j visible to all waves; everyone is done with tile j-1
     if (j + kStages - 1 < ntiles) issue_kv((j + kStages - 1) % kStages, vq[0]);
@@ -174,11 +184,18 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
       const uint8_t* r1 = r0 + 16 * kRow;
       const uint32_t sc0 = *reinterpret_cast<const uint32_t*>(r0 + kScaleOff + 4 * w);
       const uint32_t sc1 = *reinterpret_cast<const uint32_t*>(r1 + kScaleOff + 4 * w);
+      // Preload all packed K dwords before consuming them in the QK MFMA loop.
+      uint32_t k0[4], k1[4];
 #pragma unroll
       for (int blk = 0; blk < 4; ++blk) {
         const int off = w * 64 + blk * 16 + g * 4;
-        c0 = mfma(cvt_fp4(*reinterpret_cast<const uint32_t*>(r0 + off), e8m0(sc0, blk)), qn[blk], c0);
-        c1 = mfma(cvt_fp4(*reinterpret_cast<const uint32_t*>(r1 + off), e8m0(sc1, blk)), qn[blk], c1);
+        k0[blk] = *reinterpret_cast<const uint32_t*>(r0 + off);
+        k1[blk] = *reinterpret_cast<const uint32_t*>(r1 + off);
+      }
+#pragma unroll
+      for (int blk = 0; blk < 4; ++blk) {
+        c0 = mfma(cvt_fp4(k0[blk], e8m0(sc0, blk)), qn[blk], c0);
+        c1 = mfma(cvt_fp4(k1[blk], e8m0(sc1, blk)), qn[blk], c1);
       }
     }
     {
@@ -208,6 +225,13 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
       sv[i] = fmaf(s0[i], p.qk_scale, mk0[i]);
       sv[4 + i] = fmaf(s1[i], p.qk_scale, mk1[i]);
     }
+    // Issue V reads after the score/mask reads, so their waits need not drain V.
+    // Softmax arithmetic can overlap these reads before the PV loop consumes them.
+    intx2 v[4];
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk)
+      v[blk] = __builtin_amdgcn_ds_read_tr4_b64_v2i32((lds_intx2*)(kvs + v_off + blk * 16));
+
     float mloc =
         fmaxf(fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3])), fmaxf(fmaxf(sv[4], sv[5]), fmaxf(sv[6], sv[7])));
     mloc = xmax16(xmax32(mloc));
@@ -240,13 +264,14 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
     // Each 32-dim block has its own per-key E8M0 scale. Fold it into P, leaving V at unit scale.
 #pragma unroll
     for (int blk = 0; blk < 4; ++blk) {
-      bf16x8 pb;
+      uint32_t pb_u32[4];
 #pragma unroll
-      for (int i = 0; i < 8; ++i)
-        pb[i] = static_cast<__bf16>(prob[i] * e8m0(scale[i], blk));
-      const intx2 v = __builtin_amdgcn_ds_read_tr4_b64_v2i32((lds_intx2*)(kvs + v_off + blk * 16));
-      acc[2 * blk] = mfma(cvt_fp4(v[0], 1.0f), pb, acc[2 * blk]);
-      acc[2 * blk + 1] = mfma(cvt_fp4(v[1], 1.0f), pb, acc[2 * blk + 1]);
+      for (int i = 0; i < 4; ++i)
+        pb_u32[i] = pack_bf16x2(prob[2 * i] * e8m0(scale[2 * i], blk),
+                               prob[2 * i + 1] * e8m0(scale[2 * i + 1], blk));
+      const bf16x8 pb = __builtin_bit_cast(bf16x8, pb_u32);
+      acc[2 * blk] = mfma(cvt_fp4(v[blk][0], 1.0f), pb, acc[2 * blk]);
+      acc[2 * blk + 1] = mfma(cvt_fp4(v[blk][1], 1.0f), pb, acc[2 * blk + 1]);
     }
   }
 
@@ -269,12 +294,9 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
 #pragma unroll
   for (int nb = 0; nb < 8; ++nb) {
     typedef __bf16 bf16x4 __attribute__((ext_vector_type(4)));
-    const bf16x4 o = {
-        static_cast<__bf16>(acc[nb][0] * inv),
-        static_cast<__bf16>(acc[nb][1] * inv),
-        static_cast<__bf16>(acc[nb][2] * inv),
-        static_cast<__bf16>(acc[nb][3] * inv)};
-    *reinterpret_cast<bf16x4*>(op + nb * 16) = o;
+    const uint32_t o_u32[2] = {pack_bf16x2(acc[nb][0] * inv, acc[nb][1] * inv),
+                              pack_bf16x2(acc[nb][2] * inv, acc[nb][3] * inv)};
+    *reinterpret_cast<bf16x4*>(op + nb * 16) = __builtin_bit_cast(bf16x4, o_u32);
   }
   if (p.store_lse && w == 0 && g == 0)
     p.lse[static_cast<int64_t>(t) * p.H + n] = l_tot > 0.0f ? (m_i + log2f(l_tot)) * 0.6931471805599453f : -INFINITY;
