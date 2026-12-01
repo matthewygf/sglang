@@ -60,7 +60,14 @@ def _load_module():
         cuda_files=["distributed/mori_ccosdma_rs_hip.cuh"],
         cuda_wrappers=[
             (name, f"mori_ccosdma_rs::{name}")
-            for name in ("window_bytes", "has_queues", "init", "post", "consume")
+            for name in (
+                "window_bytes",
+                "has_queues",
+                "init",
+                "post",
+                "post_and_wait",
+                "consume",
+            )
         ],
         extra_include_paths=[str(include.resolve())],
         extra_cuda_cflags=["-DBUILD_CCO_SDMA=1"],
@@ -321,7 +328,10 @@ class CcoSdmaReduceScatter:
             raise ValueError("output must not partially overlap the local input shard")
 
     def post_sdma(self, input, stream):
-        """Enqueue PUT; must be paired with wait_and_reduce before the next post."""
+        """Enqueue PUT and local drain; also wait for arrivals on a single stream.
+
+        Must be paired with wait_and_reduce before the next post.
+        """
         self._check_stream(stream, self._post_stream)
         if self._pending is not None:
             raise RuntimeError("unpaired CCO SDMA post")
@@ -329,7 +339,12 @@ class CcoSdmaReduceScatter:
         if self._record_streams:
             input.record_stream(stream)
         try:
-            self._module.post(
+            post = (
+                self._module.post_and_wait
+                if self._post_stream == self._reduce_stream
+                else self._module.post
+            )
+            post(
                 self._window,
                 self._dev,
                 self._capacity,
@@ -350,8 +365,9 @@ class CcoSdmaReduceScatter:
         input, signature = self._pending
         self._check_output(output, signature, input)
         _, dtype, bytes_per_shard = signature
+        skip_wait = self._post_stream == self._reduce_stream
         try:
-            if stream != self._post_stream:
+            if not skip_wait:
                 stream.wait_stream(self._post_stream)
                 if self._record_streams:
                     input.record_stream(stream)
@@ -365,6 +381,7 @@ class CcoSdmaReduceScatter:
                 output.data_ptr(),
                 bytes_per_shard,
                 _DTYPES.index(dtype),
+                int(skip_wait),
                 stream.cuda_stream,
             )
         except Exception:

@@ -19,11 +19,13 @@ constexpr size_t kPackBytes = 16;
 
 // Prefix of the symmetric window, followed by two rank-indexed inboxes.
 // Each inbox has kRanks * capacity bytes; the self slice is unused.
-struct alignas(16) State {
+struct State {
   uint64_t dev_epoch;          // next post (owned by the post stream)
   uint64_t reduce_epoch;       // next consume (owned by the reduce stream)
   uint64_t credit[2][kRanks];  // most recently consumed epoch, indexed by consumer
+  alignas(64) uint32_t done_blocks;
 };
+static_assert(sizeof(State) % kPackBytes == 0);
 
 __host__ inline int64_t window_bytes(int64_t capacity) {
   return sizeof(State) + 2 * kRanks * capacity;
@@ -70,7 +72,9 @@ __device__ inline void put_from_input(Sdma sdma, int peer, void* dst, const void
   }
 }
 
-__global__ void post_kernel(ccoWindow_t win, const ccoDevComm* comm, const char* input, size_t capacity, size_t bytes) {
+template <bool WaitInPost>
+__device__ inline void post_impl(
+    ccoWindow_t win, const ccoDevComm* comm, const char* input, size_t capacity, size_t bytes) {
   auto* state = static_cast<State*>(ccoGetLocalPtr(win));
   const uint64_t epoch = state->dev_epoch;
   const int queues = comm->sdma.sdmaNumQueue;
@@ -92,12 +96,31 @@ __global__ void post_kernel(ccoWindow_t win, const ccoDevComm* comm, const char*
     const size_t dst_offset = inbox(epoch, capacity) + rank * capacity + begin;
     put_from_input(
         ccoSdma{*comm}, peer, ccoGetLsaPeerPtr(win, peer, dst_offset), input + peer * bytes + begin, end - begin, q);
+  }
+  if constexpr (WaitInPost) {
+    // Ring every outgoing doorbell before any lane drains or waits.
+    __syncthreads();
+  }
+  if (peer < kRanks && peer != rank) {
     // The post-stream dependency (and allocator record_stream) must cover
     // every outbound engine read, not only packet submission.
     ccoSdma{*comm}.quietQueue<ccoCoopThread>(peer, q);
+    if constexpr (WaitInPost) {
+      // Both epochs start at 1 and advance once per collective.
+      ccoSdma{*comm}.waitSignal(peer, q, epoch);
+    }
   }
   __syncthreads();
   if (threadIdx.x == 0) state->dev_epoch = epoch + 1;
+}
+
+__global__ void post_kernel(ccoWindow_t win, const ccoDevComm* comm, const char* input, size_t capacity, size_t bytes) {
+  post_impl<false>(win, comm, input, capacity, bytes);
+}
+
+__global__ void post_and_wait_kernel(
+    ccoWindow_t win, const ccoDevComm* comm, const char* input, size_t capacity, size_t bytes) {
+  post_impl<true>(win, comm, input, capacity, bytes);
 }
 
 __global__ void wait_kernel(ccoWindow_t win, const ccoDevComm* comm) {
@@ -118,10 +141,13 @@ struct alignas(kPackBytes) Values {
 };
 
 template <typename T>
-__global__ void reduce_kernel(ccoWindow_t win, const char* input, T* output, size_t capacity, size_t packs) {
+__global__ void reduce_and_release_kernel(
+    ccoWindow_t win, const ccoDevComm* comm, const char* input, T* output, size_t capacity, size_t packs) {
   using V = Values<T>;
-  const auto* state = static_cast<const State*>(ccoGetLocalPtr(win));
-  const auto* base = static_cast<const char*>(ccoGetLocalPtr(win, inbox(state->reduce_epoch, capacity)));
+  auto* state = static_cast<State*>(ccoGetLocalPtr(win));
+  const uint64_t epoch = state->reduce_epoch;
+  // The AQL kernel boundary after the signal wait invalidates L2 across XCDs.
+  const auto* base = static_cast<const char*>(ccoGetLocalPtr(win, inbox(epoch, capacity)));
   const int rank = win->lsaRank;
   const char* local = input + rank * packs * kPackBytes;
   for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < packs; i += gridDim.x * blockDim.x) {
@@ -141,18 +167,26 @@ __global__ void reduce_kernel(ccoWindow_t win, const char* input, T* output, siz
       result.data[j] = static_cast<T>(sum[j]);
     __builtin_memcpy(__builtin_assume_aligned(output + i * (kPackBytes / sizeof(T)), kPackBytes), &result, sizeof(V));
   }
-}
-
-__global__ void release_kernel(ccoWindow_t win, const ccoDevComm* comm) {
-  auto* state = static_cast<State*>(ccoGetLocalPtr(win));
-  const uint64_t epoch = state->reduce_epoch;
-  const int peer = threadIdx.x;
-  auto* sender = static_cast<State*>(ccoGetLsaPeerPtr(win, peer));
-  // Stream order puts this kernel after EVERY block reading the inbox slot.
-  __hip_atomic_store(
-      impl::global(&sender->credit[epoch & 1][comm->lsaRank]), epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  // Return credits only after every block has finished reading the inbox slot.
   __syncthreads();
-  if (peer == 0) state->reduce_epoch = epoch + 1;
+  __shared__ bool is_last;
+  if (threadIdx.x == 0) {
+    const uint32_t prev =
+        __hip_atomic_fetch_add(impl::global(&state->done_blocks), 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    is_last = (prev == gridDim.x - 1);
+  }
+  __syncthreads();
+  if (is_last) {
+    if (threadIdx.x < kRanks) {
+      auto* sender = static_cast<State*>(ccoGetLsaPeerPtr(win, threadIdx.x));
+      __hip_atomic_store(
+          impl::global(&sender->credit[epoch & 1][comm->lsaRank]), epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    if (threadIdx.x == 0) {
+      state->done_blocks = 0;
+      state->reduce_epoch = epoch + 1;
+    }
+  }
 }
 
 inline unsigned grid(size_t packs) {
@@ -187,6 +221,15 @@ inline void post(int64_t window, int64_t device_comm, int64_t capacity, int64_t 
   check_hip(hipGetLastError());
 }
 
+inline void post_and_wait(
+    int64_t window, int64_t device_comm, int64_t capacity, int64_t input, int64_t bytes, int64_t stream) {
+  auto win = reinterpret_cast<ccoWindow_t>(window);
+  auto s = reinterpret_cast<hipStream_t>(stream);
+  post_and_wait_kernel<<<1, 64, 0, s>>>(
+      win, reinterpret_cast<const ccoDevComm*>(device_comm), reinterpret_cast<const char*>(input), capacity, bytes);
+  check_hip(hipGetLastError());
+}
+
 inline void consume(
     int64_t window,
     int64_t device_comm,
@@ -195,24 +238,29 @@ inline void consume(
     int64_t output,
     int64_t bytes,
     int64_t dtype,
+    int64_t skip_wait,
     int64_t stream) {
   auto win = reinterpret_cast<ccoWindow_t>(window);
   auto comm = reinterpret_cast<const ccoDevComm*>(device_comm);
   auto s = reinterpret_cast<hipStream_t>(stream);
   auto src = reinterpret_cast<const char*>(input);
-  const size_t packs = bytes / kPackBytes;
+  const int64_t packs = bytes / static_cast<int64_t>(kPackBytes);
+  TVM_FFI_CHECK(packs > 0, ValueError) << "ReduceScatter requires at least one pack";
   TVM_FFI_CHECK(0 <= dtype && dtype <= 2, ValueError) << "unsupported ReduceScatter dtype";
-  wait_kernel<<<1, 64, 0, s>>>(win, comm);
-  check_hip(hipGetLastError());
-  if (dtype == 0) {
-    reduce_kernel<<<grid(packs), kThreads, 0, s>>>(win, src, reinterpret_cast<hip_bfloat16*>(output), capacity, packs);
-  } else if (dtype == 1) {
-    reduce_kernel<<<grid(packs), kThreads, 0, s>>>(win, src, reinterpret_cast<__half*>(output), capacity, packs);
-  } else {
-    reduce_kernel<<<grid(packs), kThreads, 0, s>>>(win, src, reinterpret_cast<float*>(output), capacity, packs);
+  if (!skip_wait) {
+    wait_kernel<<<1, 64, 0, s>>>(win, comm);
+    check_hip(hipGetLastError());
   }
-  check_hip(hipGetLastError());
-  release_kernel<<<1, kRanks, 0, s>>>(win, comm);
+  if (dtype == 0) {
+    reduce_and_release_kernel<<<grid(packs), kThreads, 0, s>>>(
+        win, comm, src, reinterpret_cast<hip_bfloat16*>(output), capacity, packs);
+  } else if (dtype == 1) {
+    reduce_and_release_kernel<<<grid(packs), kThreads, 0, s>>>(
+        win, comm, src, reinterpret_cast<__half*>(output), capacity, packs);
+  } else {
+    reduce_and_release_kernel<<<grid(packs), kThreads, 0, s>>>(
+        win, comm, src, reinterpret_cast<float*>(output), capacity, packs);
+  }
   check_hip(hipGetLastError());
 }
 

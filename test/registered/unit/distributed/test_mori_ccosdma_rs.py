@@ -50,14 +50,16 @@ def test_clear_peer_access_already_enabled(monkeypatch, error):
     get_last_error.assert_called_once_with()
 
 
+@pytest.mark.parametrize("single_stream", (True, False), ids=("fused", "split"))
 @pytest.mark.parametrize("queues", (2, 4))
 @pytest.mark.parametrize("seed", range(8))
-def test_ping_pong_credit_and_arrival(seed, queues):
+def test_ping_pong_credit_and_arrival(seed, queues, single_stream):
     # Device epochs survive replay; host arguments never change. Independently
     # scheduled stripes may arrive out of order across queues on the same peer.
     rng = random.Random(seed)
-    post = [1] * WORLD
+    post = [1] * WORLD  # Next epoch to ring doorbells, not to finish posting.
     consume = [1] * WORLD
+    blocks_left = [0] * WORLD
     credit = [[[0] * WORLD for _ in range(2)] for _ in range(WORLD)]
     inbox = [
         [[[None] * queues for _ in range(WORLD)] for _ in range(2)]
@@ -65,15 +67,34 @@ def test_ping_pong_credit_and_arrival(seed, queues):
     ]
     signals = [[[0] * queues for _ in range(WORLD)] for _ in range(WORLD)]
     inflight = []
+
+    def drained(rank, epoch):
+        return all(
+            min(signals[dst][rank]) >= epoch for dst in range(WORLD) if dst != rank
+        )
+
     while min(consume) <= EPOCHS:
         ready = []
         for rank in range(WORLD):
             e = post[rank]
-            if e <= EPOCHS and (e <= 2 or min(credit[rank][e & 1]) >= e - 2):
+            # Split post only waits for local drain; fused post shares the
+            # reduce stream, so the prior reduction also has to finish.
+            if (
+                e <= EPOCHS
+                and drained(rank, e - 1)
+                and (not single_stream or consume[rank] == e)
+                and (e <= 2 or min(credit[rank][e & 1]) >= e - 2)
+            ):
                 ready.append(("post", rank, e))
             e = consume[rank]
-            if post[rank] > e and all(
-                min(signals[rank][src]) >= e for src in range(WORLD) if src != rank
+            if blocks_left[rank]:
+                ready.append(("block_done", rank, e))
+            elif (
+                post[rank] > e
+                and drained(rank, e)
+                and all(
+                    min(signals[rank][src]) >= e for src in range(WORLD) if src != rank
+                )
             ):
                 ready.append(("reduce", rank, e))
         ready.extend(("arrive", i, e) for i, (_, _, _, e) in enumerate(inflight))
@@ -97,23 +118,37 @@ def test_ping_pong_credit_and_arrival(seed, queues):
             assert e <= 2 or consume[dst] > e - 2
             inbox[dst][e & 1][src][q] = e
             signals[dst][src][q] += 1
+        elif op == "reduce":
+            blocks_left[rank] = 1 + (e + rank) % 4
         else:
+            assert op == "block_done"
             for src in range(WORLD):
                 # The local contribution comes directly from input, not the inbox.
                 assert inbox[rank][slot][src] == [None if src == rank else e] * queues
-                credit[src][slot][rank] = e
-            consume[rank] += 1
+            blocks_left[rank] -= 1
+            if blocks_left[rank] == 0:
+                for src in range(WORLD):
+                    credit[src][slot][rank] = e
+                consume[rank] += 1
     assert not inflight
     assert signals[0][1:] == [[EPOCHS] * queues] * (WORLD - 1)
 
 
 @pytest.mark.parametrize("options", [{}, {"record_streams": False}])
-def test_split_enqueue_and_validation(monkeypatch, options):
+@pytest.mark.parametrize("single_stream", (True, False), ids=("2-kernel", "3-kernel"))
+def test_enqueue_protocol_and_validation(monkeypatch, options, single_stream):
     dev = torch.device("cuda:0")
     post = SimpleNamespace(device=dev, cuda_stream=123, wait_stream=Mock())
-    reduce = SimpleNamespace(device=dev, cuda_stream=456, wait_stream=Mock())
+    reduce = (
+        post
+        if single_stream
+        else SimpleNamespace(device=dev, cuda_stream=456, wait_stream=Mock())
+    )
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    module = Mock()
+    module = Mock(spec_set=("post", "post_and_wait", "consume"))
+    post_call = module.post_and_wait if single_stream else module.post
+    unused_post_call = module.post if single_stream else module.post_and_wait
+    consume_tail = (32, 0, int(single_stream), reduce.cuda_stream)
     rs = CcoSdmaReduceScatter(
         SimpleNamespace(is_valid=True), 1, 2, module, 64, post, reduce, **options
     )
@@ -136,29 +171,36 @@ def test_split_enqueue_and_validation(monkeypatch, options):
         rs.reduce_scatter_async(tensor((2, 16), 320), source, post)
     with pytest.raises(ValueError, match="partially overlap"):
         rs.reduce_scatter_async(tensor((1, 16), 176), source, post)
-    module.post.assert_not_called()
+    assert not module.mock_calls
     for _ in range(2):
         rs.post_sdma(source, post)
         with pytest.raises(RuntimeError, match="unpaired"):
             rs.post_sdma(source, post)
         rs.wait_and_reduce(output, reduce)
-    assert module.post.call_count == module.consume.call_count == 2
-    assert reduce.wait_stream.call_count == 2
+    assert post_call.call_count == module.consume.call_count == 2
+    post_call.assert_called_with(1, 2, 64, 160, 32, 123)
+    module.consume.assert_called_with(1, 2, 64, 160, 320, *consume_tail)
+    assert reduce.wait_stream.call_count == (0 if single_stream else 2)
     if options.get("record_streams", True):
-        assert (
-            source.record_stream.call_args_list == [((post,), {}), ((reduce,), {})] * 2
-        )
+        source_calls = [((post,), {})]
+        if not single_stream:
+            source_calls.append(((reduce,), {}))
+        assert source.record_stream.call_args_list == source_calls * 2
         assert output.record_stream.call_args_list == [((reduce,), {})] * 2
     else:
         source.record_stream.assert_not_called()
         output.record_stream.assert_not_called()
-    post.wait_stream.assert_not_called()  # next post can overlap the prior reduction
+    post.wait_stream.assert_not_called()  # next split post can overlap reduction
     rs.reduce_scatter_async(output, source, post)
-    module.post.assert_called_with(1, 2, 64, 160, 32, 123)
-    module.consume.assert_called_with(1, 2, 64, 160, 320, 32, 0, 456)
-    post.wait_stream.assert_called_once_with(reduce)
+    post_call.assert_called_with(1, 2, 64, 160, 32, 123)
+    module.consume.assert_called_with(1, 2, 64, 160, 320, *consume_tail)
+    if single_stream:
+        post.wait_stream.assert_not_called()
+    else:
+        post.wait_stream.assert_called_once_with(reduce)
     rs.reduce_scatter_async(tensor((1, 16), 160), source, post)
-    module.consume.assert_called_with(1, 2, 64, 160, 160, 32, 0, 456)
+    module.consume.assert_called_with(1, 2, 64, 160, 160, *consume_tail)
+    unused_post_call.assert_not_called()
 
 
 def test_disconnected_peer_pair_falls_back_on_all_ranks(monkeypatch, caplog):
@@ -270,7 +312,14 @@ def test_hip_source(revision, tmp_path):
         "namespace sglang {\n"
         + "".join(
             f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({n}, (mori_ccosdma_rs::{n}));\n"
-            for n in ("window_bytes", "has_queues", "init", "post", "consume")
+            for n in (
+                "window_bytes",
+                "has_queues",
+                "init",
+                "post",
+                "post_and_wait",
+                "consume",
+            )
         )
         + "}\n"
     )
