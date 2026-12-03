@@ -16,7 +16,7 @@ def validate_mxfp4_args(cfg, *, is_hip: bool, final: bool = False) -> None:
         raise ValueError(f"{label} requires DCP1 and no prefill context parallelism.")
 
     flags = (
-        "enable_hisparse enable_hierarchical_cache enable_lmcache enable_flexkv "
+        "enable_hisparse enable_lmcache enable_flexkv "
         "enable_session_radix_cache enable_unified_memory enable_page_major_kv_layout "
         "enable_unified_cache_external_linker enable_linker_mla_dedup "
         "enable_kv_cache_sharding enable_pd_role_switch prefill_only_disable_kv_cache "
@@ -26,6 +26,7 @@ def validate_mxfp4_args(cfg, *, is_hip: bool, final: bool = False) -> None:
     ).split()
     defaults = {
         "radix_cache_backend": None,
+        "hicache_storage_backend": None,
         "disaggregation_mode": "null",
         "disaggregation_decode_host_receive_threshold": 1.0,
         "speculative_algorithm": None,
@@ -40,6 +41,16 @@ def validate_mxfp4_args(cfg, *, is_hip: bool, final: bool = False) -> None:
         raise ValueError(f"{label} does not support {options}.")
     if (final or cfg.page_size is not None) and cfg.page_size not in (1, 64):
         raise ValueError(f"{label} requires --page-size 1 or 64.")
+    if final and cfg.enable_hierarchical_cache:
+        io_layout = (cfg.hicache_io_backend, cfg.hicache_mem_layout)
+        if io_layout != ("direct", "page_first_direct") and not (
+            cfg.page_size == 64 and io_layout == ("kernel", "page_first")
+        ):
+            raise ValueError(
+                f"{label} HiCache L2 requires --hicache-io-backend direct with "
+                "--hicache-mem-layout page_first_direct, or kernel with "
+                "page_first at --page-size 64."
+            )
     if cfg.dsa_paged_mqa_logits_backend not in ("auto", "aiter"):
         raise ValueError(f"{label} requires --dsa-paged-mqa-logits-backend auto/aiter.")
     backend = cfg.attention_backend

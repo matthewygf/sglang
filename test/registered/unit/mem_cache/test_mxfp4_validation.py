@@ -5,6 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.arg_groups.hicache_hook import (
+    handle_hicache,
+    handle_hicache_ratio_default,
+)
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.mem_cache.mxfp4_validation import (
     validate_mxfp4_args,
     validate_mxfp4_model,
@@ -42,7 +47,7 @@ def test_native_device_radix_is_admitted(page_size, final, disable_radix_cache):
     "field,value",
     dict(
         enable_hisparse=True,
-        enable_hierarchical_cache=True,
+        hicache_storage_backend="file",
         enable_lmcache=True,
         enable_flexkv=True,
         enable_session_radix_cache=True,
@@ -82,6 +87,71 @@ def test_unsupported_flags(field, value, final):
         match = "requires the DSA attention backend"
     with pytest.raises(ValueError, match=match):
         validate_mxfp4_args(config(**{field: value}), is_hip=True, final=final)
+
+
+@pytest.mark.parametrize(
+    "page_size,io_backend,layout,allowed",
+    [
+        (1, "direct", "page_first_direct", True),
+        (64, "direct", "page_first_direct", True),
+        (64, "kernel", "page_first", True),
+        (1, "kernel", "page_first", False),
+        (64, "kernel", "layer_first", False),
+        (64, "direct", "layer_first", False),
+        (1, "direct", "page_first", False),
+    ],
+)
+def test_hicache_l2_resolved_allowlist(page_size, io_backend, layout, allowed):
+    args = config(
+        enable_hierarchical_cache=True,
+        page_size=page_size,
+        hicache_io_backend=io_backend,
+        hicache_mem_layout=layout,
+    )
+    validate_mxfp4_args(args, is_hip=True, final=False)
+    if allowed:
+        validate_mxfp4_args(args, is_hip=True, final=True)
+    else:
+        with pytest.raises(
+            ValueError, match="HiCache L2 requires --hicache-io-backend direct"
+        ):
+            validate_mxfp4_args(args, is_hip=True, final=True)
+
+
+@pytest.mark.parametrize(
+    "page_size,io_backend,layout",
+    [
+        (1, "direct", "page_first"),
+        (64, "kernel", "page_first_direct"),
+        (64, "kernel", "page_first"),
+        (1, "kernel", "page_first"),
+    ],
+)
+def test_hicache_l2_normalization_through_handle_hicache(page_size, io_backend, layout):
+    args = config(
+        enable_hierarchical_cache=True,
+        page_size=page_size,
+        hicache_io_backend=io_backend,
+        hicache_mem_layout=layout,
+    )
+    validate_mxfp4_args(args, is_hip=True, final=False)
+    handle_hicache_ratio_default(args)
+    handle_hicache(args)
+    cfg = resolving_view(args)
+    if (page_size, io_backend, layout) == (1, "kernel", "page_first"):
+        with pytest.raises(
+            ValueError, match="HiCache L2 requires --hicache-io-backend direct"
+        ):
+            validate_mxfp4_args(cfg, is_hip=True, final=True)
+    else:
+        validate_mxfp4_args(cfg, is_hip=True, final=True)
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_hicache_l3_rejected_when_hicache_enabled(final):
+    args = config(enable_hierarchical_cache=True, hicache_storage_backend="file")
+    with pytest.raises(ValueError, match="does not support --hicache-storage-backend"):
+        validate_mxfp4_args(args, is_hip=True, final=final)
 
 
 def test_other_dtype_returns_early_but_native_draft_is_rejected():

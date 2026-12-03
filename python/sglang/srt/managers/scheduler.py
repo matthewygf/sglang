@@ -6588,6 +6588,12 @@ class Scheduler(
                 success=False, message="Hierarchical cache is not enabled."
             )
 
+        if get_model().kv_cache_dtype == "mxfp4_ds_mla":
+            return AttachHiCacheStorageReqOutput(
+                success=False,
+                message="mxfp4_ds_mla KV cache does not support HiCache L3.",
+            )
+
         if not self.is_fully_idle():
             return AttachHiCacheStorageReqOutput(
                 success=False,
