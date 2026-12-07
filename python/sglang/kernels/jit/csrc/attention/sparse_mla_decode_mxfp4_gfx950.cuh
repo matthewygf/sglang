@@ -159,8 +159,8 @@ struct Kargs {
   void* __restrict__ lse;               // [R * S, H] fp32 natural log
   int H;
   int total_tokens;
-  int kv_stride_b;
-  int kv_range_b;
+  uint32_t kv_stride_b;
+  uint32_t kv_range_b;
   int topk;
   int num_splits;
   int64_t stride_q_nope_r, stride_q_nope_h;  // element strides
@@ -794,6 +794,31 @@ __device__ inline int kv_slot_in_tile(int warp_id, int lane_id) {
   return (lane_id / threads_d) * T::smem_n_rpt + warp_id % T::smem_n_rpt;
 }
 
+// Keep the row and per-lane byte offsets unsigned until issuing the DMA. Opus's
+// layout offsets are signed element offsets, so only use them within a single row.
+template <int Vec, class Element, class LayoutG, class LayoutS>
+__device__ inline void async_load_kv_row(
+    opus::gmem<Element>& src,
+    OPUS_LDS_ADDR void* dst,
+    const LayoutG& u_g,
+    const LayoutS& u_s,
+    int token,
+    uint32_t kv_stride_b) {
+  constexpr auto count = opus::layout_load_traits<LayoutG, Vec>::r_elem;
+  const auto lane_offsets = opus::layout_to_offsets<Vec>(u_g);
+  const auto lds_offsets = opus::layout_to_offsets<Vec>(u_s);
+  using Scalar = typename opus::gmem<Element>::scalar_type;
+  auto* lds = reinterpret_cast<OPUS_LDS_ADDR Scalar*>(dst);
+  const uint32_t row_b = token < 0 ? 0u : static_cast<uint32_t>(token) * kv_stride_b;
+#pragma unroll
+  for (int i = 0; i < count.value; ++i) {
+    // The largest admissible span is 0xfffffff0 (16-B aligned), so this is OOB for every SRD.
+    const auto lane_b = static_cast<uint32_t>(lane_offsets[i]) * static_cast<uint32_t>(sizeof(Element));
+    const uint32_t voff = token < 0 ? 0xfffffff0u : row_b + lane_b;
+    src.template _async_load<Vec>(lds + lds_offsets[i], std::bit_cast<int32_t>(voff));
+  }
+}
+
 template <class Traits, class VQN, class VQR, class VO>
 __device__ void mla_decode_le2_tiles(
     Kargs kargs,
@@ -820,12 +845,12 @@ __device__ void mla_decode_le2_tiles(
   asm volatile("" : "+v"(lane_id));
   const int warp_id = __builtin_amdgcn_readfirstlane(thread_id_x() / T::WARP_SIZE);
 
+  const uint32_t rope_off = kargs.kv_range_b == 0 ? 0u : kRopeOff;
+  const uint32_t scale_off = kargs.kv_range_b == 0 ? 0u : kScaleOff;
   auto g_k_nope = make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv), kargs.kv_range_b);
-  auto g_k_rope = make_gmem(
-      reinterpret_cast<const D_ROPE*>(kargs.kv + kRopeOff), max(0, kargs.kv_range_b - kRopeOff));
+  auto g_k_rope = make_gmem(reinterpret_cast<const D_ROPE*>(kargs.kv + rope_off), kargs.kv_range_b - rope_off);
   auto g_kv_indices = make_gmem(kargs.indices + page_idx_begin, valid_kv_len * sizeof(int));
-  auto g_kv_scale =
-      make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv + kScaleOff), max(0, kargs.kv_range_b - kScaleOff));
+  auto g_kv_scale = make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv + scale_off), kargs.kv_range_b - scale_off);
 
   auto s_k_nope = make_smem(reinterpret_cast<D_NOPE*>(smem_kv));
   auto s_k_rope = make_smem(reinterpret_cast<D_ROPE*>(smem_kv + T::smem_k_nope_bytes));
@@ -889,8 +914,6 @@ __device__ void mla_decode_le2_tiles(
     // Valid prefix slots must be in the pool. Bound the arithmetic even on bad input.
     return static_cast<unsigned>(token) < static_cast<unsigned>(kargs.total_tokens) ? token : -1;
   };
-  auto kv_nope_offset = [&](int token_idx) { return token_idx * kargs.kv_stride_b; };
-  auto kv_rope_offset = [&](int token_idx) { return token_idx * (kargs.kv_stride_b / 2); };
 
   auto compute_qk_nope = [&](auto& s, auto& q, auto& k, auto& scale_q, auto& v_k_mxscl) {
     clear(s);
@@ -945,11 +968,11 @@ __device__ void mla_decode_le2_tiles(
   };
 
   auto async_load_kv = [&](int kv_page) {
-    async_load<T::VEC_KV_NOPE>(g_k_nope, s_k_nope.ptr, u_gk_nope + kv_nope_offset(kv_page), u_sk_nope);
+    async_load_kv_row<T::VEC_KV_NOPE>(g_k_nope, s_k_nope.ptr, u_gk_nope, u_sk_nope, kv_page, kargs.kv_stride_b);
     if (warp_id < 4) {
-      async_load<T::VEC_KV_ROPE>(g_k_rope, s_k_rope.ptr, u_gk_rope + kv_rope_offset(kv_page), u_sk_rope);
+      async_load_kv_row<T::VEC_KV_ROPE>(g_k_rope, s_k_rope.ptr, u_gk_rope, u_sk_rope, kv_page, kargs.kv_stride_b);
     } else {
-      async_load<4>(g_kv_scale, s_k_mxscl.ptr, u_gk_mxscl + kv_page * kargs.kv_stride_b, u_sk_mxscl);
+      async_load_kv_row<4>(g_kv_scale, s_k_mxscl.ptr, u_gk_mxscl, u_sk_mxscl, kv_page, kargs.kv_stride_b);
     }
   };
   async_load_kv(load_kv_page(tile_begin));
@@ -1029,12 +1052,12 @@ __device__ void mla_decode_pipelined(
   const int warp_id = __builtin_amdgcn_readfirstlane(thread_id_x() / T::WARP_SIZE);
   const int stagger = warp_id / 4;
 
+  const uint32_t rope_off = kargs.kv_range_b == 0 ? 0u : kRopeOff;
+  const uint32_t scale_off = kargs.kv_range_b == 0 ? 0u : kScaleOff;
   auto g_k_nope = make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv), kargs.kv_range_b);
-  auto g_k_rope = make_gmem(
-      reinterpret_cast<const D_ROPE*>(kargs.kv + kRopeOff), max(0, kargs.kv_range_b - kRopeOff));
+  auto g_k_rope = make_gmem(reinterpret_cast<const D_ROPE*>(kargs.kv + rope_off), kargs.kv_range_b - rope_off);
   auto g_kv_indices = make_gmem(kargs.indices + page_idx_begin, valid_kv_len * sizeof(int));
-  auto g_kv_scale =
-      make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv + kScaleOff), max(0, kargs.kv_range_b - kScaleOff));
+  auto g_kv_scale = make_gmem(reinterpret_cast<const D_NOPE*>(kargs.kv + scale_off), kargs.kv_range_b - scale_off);
 
   auto s_k_nope = make_smem(reinterpret_cast<D_NOPE*>(smem_kv));
   auto s_k_rope = make_smem(reinterpret_cast<D_ROPE*>(smem_kv + T::smem_k_nope_bytes));
@@ -1115,29 +1138,32 @@ __device__ void mla_decode_pipelined(
     // Valid prefix slots must be in the pool. Bound the arithmetic even on bad input.
     return static_cast<unsigned>(token) < static_cast<unsigned>(kargs.total_tokens) ? token : -1;
   };
-  auto kv_nope_offset = [&](int token_idx) { return token_idx * kargs.kv_stride_b; };
-  auto kv_rope_offset = [&](int token_idx) { return token_idx * (kargs.kv_stride_b / 2); };
-  auto kv_scale_offset = [&](int token_idx) { return token_idx * kargs.kv_stride_b; };
 
   auto async_load_kv = [&](auto slot_n, int token_idx) {
     constexpr int sl = decltype(slot_n)::value;
-    async_load<T::VEC_KV_NOPE>(
+    async_load_kv_row<T::VEC_KV_NOPE>(
         g_k_nope,
         s_k_nope.ptr,
-        u_gk_nope + kv_nope_offset(token_idx),
-        u_sk_nope + number<sl*(T::smem_kv_bytes() / sizeof(D_NOPE))>{});
+        u_gk_nope,
+        u_sk_nope + number<sl*(T::smem_kv_bytes() / sizeof(D_NOPE))>{},
+        token_idx,
+        kargs.kv_stride_b);
     if (warp_id < 4) {
-      async_load<T::VEC_KV_ROPE>(
+      async_load_kv_row<T::VEC_KV_ROPE>(
           g_k_rope,
           s_k_rope.ptr,
-          u_gk_rope + kv_rope_offset(token_idx),
-          u_sk_rope + number<sl*(T::smem_kv_bytes() / sizeof(D_ROPE))>{});
+          u_gk_rope,
+          u_sk_rope + number<sl*(T::smem_kv_bytes() / sizeof(D_ROPE))>{},
+          token_idx,
+          kargs.kv_stride_b);
     } else {
-      async_load<4>(
+      async_load_kv_row<4>(
           g_kv_scale,
           s_k_mxscl.ptr,
-          u_gk_mxscl + kv_scale_offset(token_idx),
-          u_sk_mxscl + number<sl*(T::smem_mxscl_bytes / sizeof(D_NOPE))>{});
+          u_gk_mxscl,
+          u_sk_mxscl + number<sl*(T::smem_mxscl_bytes / sizeof(D_NOPE))>{},
+          token_idx,
+          kargs.kv_stride_b);
     }
   };
 
@@ -1873,10 +1899,10 @@ struct SparseMlaDecodeMxfp4Gfx950Kernel {
     RuntimeCheck(kv.ndim() == 2 && kv.size(-1) == kRowBytes && kv.stride(-1) == 1, "kv [N, 400] unit byte columns");
     const int64_t stride = kv.stride(0);
     const int64_t n = kv.size(0);
-    constexpr int64_t max_byte = 0x7fffffffLL;
+    constexpr int64_t max_byte = 0xffffffffLL;
     RuntimeCheck(
         stride >= kRowBytes && stride % 16 == 0 && stride <= max_byte,
-        "KV row stride must be a multiple of 16 and >= 400");
+        "KV row stride must be >= 400, 16-B aligned and fit uint32_t");
     RuntimeCheck(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0, "KV base must be 16-byte aligned");
     RuntimeCheck(n == 0 || n - 1 <= (max_byte - kRowBytes) / stride, "KV pool must fit 32-bit byte offsets");
     const int64_t kv_range = n == 0 ? 0 : (n - 1) * stride + kRowBytes;
@@ -1907,8 +1933,8 @@ struct SparseMlaDecodeMxfp4Gfx950Kernel {
     kargs.lse = lse.data_ptr();
     kargs.H = static_cast<int>(H);
     kargs.total_tokens = static_cast<int>(n);
-    kargs.kv_stride_b = static_cast<int>(stride);
-    kargs.kv_range_b = static_cast<int>(kv_range);
+    kargs.kv_stride_b = static_cast<uint32_t>(stride);
+    kargs.kv_range_b = static_cast<uint32_t>(kv_range);
     kargs.topk = static_cast<int>(indices.size(1));
     kargs.num_splits = static_cast<int>(num_splits);
     kargs.stride_q_nope_r = q_nope.stride(0);

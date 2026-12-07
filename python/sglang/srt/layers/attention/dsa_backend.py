@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -4285,6 +4286,42 @@ class DeepseekSparseAttnBackend(
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
             triton_sparse_mla_decode_splitk,
         )
+
+        # Option A: the split prefill kernel accepts all 12 local decode heads
+        # directly, including the -1 padding in the physical page table.
+        if (
+            self.attn_dcp_size == 1
+            and self.dsa_kv_cache_store_mxfp4
+            and os.environ.get("SGLANG_MXFP4_NATIVE_DECODE_GFX950") == "1"
+            and q_nope.ndim == 3
+            and q_nope.shape[1] == 12
+            and 1 <= q_nope.shape[0] <= 128
+            and page_table_1.shape == (q_nope.shape[0], 2048)
+            and page_table_1.device == q_nope.device
+            and torch.version.hip
+            and q_nope.device.type == "cuda"
+            and torch.cuda.get_device_properties(q_nope.device).gcnArchName.split(":")[0]
+            == "gfx950"
+        ):
+            from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
+                sparse_mla_mxfp4_decode_splits,
+                sparse_mla_split_mxfp4_gfx950,
+                supports_sparse_mla_prefill_mxfp4_gfx950,
+            )
+
+            if supports_sparse_mla_prefill_mxfp4_gfx950(
+                q_nope, q_rope, kv_cache, v_head_dim
+            ):
+                return sparse_mla_split_mxfp4_gfx950(
+                    q_nope,
+                    q_rope,
+                    kv_cache,
+                    page_table_1,
+                    sm_scale,
+                    sparse_mla_mxfp4_decode_splits(*page_table_1.shape),
+                    d_v=v_head_dim,
+                    return_lse=False,
+                ).squeeze(0)
 
         stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
         workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])

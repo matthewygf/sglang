@@ -46,6 +46,10 @@ def _has_aligned_q_layout(q: torch.Tensor) -> bool:
 def supports_sparse_mla_decode_mxfp4_gfx950(
     q_nope: torch.Tensor, q_rope: torch.Tensor, kv: torch.Tensor, d_v: int
 ) -> bool:
+    if kv.ndim != 3:
+        return False
+    rows, stride = kv.size(0), kv.stride(0)
+    span = 0 if rows == 0 else (rows - 1) * stride + ROW_BYTES
     if (
         d_v != D_V
         or q_nope.ndim != 3
@@ -58,15 +62,14 @@ def supports_sparse_mla_decode_mxfp4_gfx950(
         or q_rope.dtype != torch.bfloat16
         or q_rope.device != q_nope.device
         or not _has_aligned_q_layout(q_rope)
-        or kv.ndim != 3
         or kv.shape[1:] != (1, ROW_BYTES)
         or kv.dtype != torch.uint8
         or kv.device != q_nope.device
         or kv.stride(-1) != 1
-        or not ROW_BYTES <= kv.stride(0) <= 0x7FFFFFFF
-        or kv.stride(0) % 16 != 0
+        or not ROW_BYTES <= stride <= 0xFFFFFFFF
+        or stride % 16 != 0
         or kv.data_ptr() % 16 != 0
-        or (kv.size(0) - 1) * kv.stride(0) + ROW_BYTES > 0x7FFFFFFF
+        or span > 0xFFFFFFFF
         or not torch.version.hip
         or q_nope.device.type != "cuda"
     ):

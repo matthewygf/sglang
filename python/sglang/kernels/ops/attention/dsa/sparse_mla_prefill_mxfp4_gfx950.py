@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
 _ROW_BYTES = 400
-_MAX_OFFSET = 0x7FFFFFFF
+_MAX_OFFSET = 0xFFFFFFFF
 
 
 @cache_once
@@ -32,6 +32,10 @@ def supports_sparse_mla_prefill_mxfp4_gfx950(
     q_nope: torch.Tensor, q_rope: torch.Tensor, kv: torch.Tensor, d_v: int
 ) -> bool:
     """Check the layout contract; the caller gates on gfx950 separately."""
+    if kv.ndim != 3:
+        return False
+    rows, stride = kv.size(0), kv.stride(0)
+    span = 0 if rows == 0 else (rows - 1) * stride + _ROW_BYTES
     return (
         d_v == 512
         and q_nope.dtype == q_rope.dtype == torch.bfloat16
@@ -46,10 +50,10 @@ def supports_sparse_mla_prefill_mxfp4_gfx950(
         and kv.dtype == torch.uint8
         and kv.shape[1:] == (1, _ROW_BYTES)
         and kv.stride(-1) == 1
-        and _ROW_BYTES <= kv.stride(0) <= _MAX_OFFSET
-        and kv.stride(0) % 16 == 0
+        and _ROW_BYTES <= stride <= _MAX_OFFSET
+        and stride % 16 == 0
         and kv.data_ptr() % 16 == 0
-        and kv.shape[0] * kv.stride(0) <= _MAX_OFFSET
+        and span <= _MAX_OFFSET
     )
 
 

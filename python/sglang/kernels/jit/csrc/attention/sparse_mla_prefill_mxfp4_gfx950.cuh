@@ -58,7 +58,8 @@ SGL_DEVICE bf16x8 cvt_fp4(uint32_t v, float scale) {
 // kStages tiles of KV rows live in LDS; wave w fetches rows [8w, 8w + 8) of each tile with
 // LDS DMA (lanes 0..49 move one 16-B chunk each, two adjacent rows per instruction).
 template <bool kSplit>
-__global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(const Params p, uint32_t kv_stride_b) {
+__global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(
+    const Params p, uint32_t kv_stride_b, uint32_t kv_rows) {
   __shared__ __attribute__((aligned(16))) uint8_t s_kv[kStages][kTileBytes];
   __shared__ __attribute__((aligned(16))) float s_mask[kStages][kKeys];  // 0 or -inf per key
   __shared__ floatx4 s_red[kWaves][2][64];
@@ -106,7 +107,6 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(cons
   // Lanes l hold the index of row 8w + (l & 7) of tile j.
   // Branch-free (clamped address, then masked) so no load result merges at a join, which
   // would make the compiler wait for every outstanding load.
-  const uint32_t kv_rows = p.kv_bytes / kv_stride_b;
   auto load_idx = [&](int j) -> int {
     const int k = (j0 + j) * kKeys + kRowsPerWave * w + (l & 7);
     const int v = idx_row[min(k, p.topk - 1)];
@@ -322,7 +322,7 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
     const int64_t T = q_nope.size(0);
     if (T == 0) return;
     LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(
-        k::sparse_mla_prefill_mxfp4_kernel<false>, p, static_cast<uint32_t>(kv.stride(0)));
+        k::sparse_mla_prefill_mxfp4_kernel<false>, p, static_cast<uint32_t>(kv.stride(0)), static_cast<uint32_t>(kv.size(0)));
   }
 
   static void run_split(
@@ -352,7 +352,7 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
     p.part_l = p.part_m + parts;
     const DLDevice dev = q_nope.device();
     LaunchKernel(dim3(static_cast<uint32_t>(T), static_cast<uint32_t>(splits)), k::kThreads, dev)(
-        k::sparse_mla_prefill_mxfp4_kernel<true>, p, static_cast<uint32_t>(kv.stride(0)));
+        k::sparse_mla_prefill_mxfp4_kernel<true>, p, static_cast<uint32_t>(kv.stride(0)), static_cast<uint32_t>(kv.size(0)));
     LaunchKernel(static_cast<uint32_t>(T * p.H), 128, dev)(
         sparse_mla_prefill_gfx950::sparse_mla_split_combine_kernel, p, static_cast<int>(splits));
   }
@@ -369,11 +369,12 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
       int64_t store_lse) {
     using namespace host;
     namespace k = sparse_mla_prefill_mxfp4_gfx950;
-    constexpr int64_t max_byte = 0x7fffffffLL;
+    constexpr int64_t max_i32 = 0x7fffffffLL;
+    constexpr int64_t max_byte = 0xffffffffLL;
     const int64_t T = q_nope.size(0);
     const int64_t H = q_nope.size(1);
     RuntimeCheck(H >= 1 && H <= 16, "1..16 heads");
-    RuntimeCheck(T <= max_byte / H, "query grid too large");
+    RuntimeCheck(T <= max_i32 / H, "query grid too large");
     RuntimeCheck(q_nope.ndim() == 3 && q_nope.size(2) == 512 && q_nope.stride(2) == 1, "q_nope [T, H, 512]");
     RuntimeCheck(
         q_rope.ndim() == 3 && q_rope.size(0) == T && q_rope.size(1) == H && q_rope.size(2) == 64 &&
@@ -389,21 +390,25 @@ struct SparseMlaPrefillMxfp4Gfx950Kernel {
             is_type<uint8_t>(kv.dtype()),
         "kv must be uint8 [N, 1, 400] with unit byte columns");
     const int64_t stride = kv.stride(0);
-    RuntimeCheck(stride >= k::kRow && stride % 16 == 0, "KV byte stride must be >= 400 and 16-B aligned");
+    const int64_t n = kv.size(0);
+    RuntimeCheck(
+        stride >= k::kRow && stride % 16 == 0 && stride <= max_byte,
+        "KV byte stride must be >= 400, 16-B aligned and fit uint32_t");
     RuntimeCheck(reinterpret_cast<uintptr_t>(kv.data_ptr()) % 16 == 0, "KV base must be 16-B aligned");
-    RuntimeCheck(stride <= max_byte && kv.size(0) <= max_byte / stride, "KV pool must fit a 31-bit buffer offset");
+    RuntimeCheck(n == 0 || n - 1 <= (max_byte - k::kRow) / stride, "KV pool must fit 32-bit byte offsets");
+    const int64_t span = n == 0 ? 0 : (n - 1) * stride + k::kRow;
     RuntimeCheck(
         indices.ndim() == 2 && indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1),
         "indices [T, topk] dense");
     // Leave room for the clamped future-tile index prefetch.
-    RuntimeCheck(indices.size(1) >= 1 && indices.size(1) <= max_byte - 2 * k::kStages * k::kKeys, "invalid topk");
+    RuntimeCheck(indices.size(1) >= 1 && indices.size(1) <= max_i32 - 2 * k::kStages * k::kKeys, "invalid topk");
     RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
     k::Params p{};
     p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
     p.q_rope = static_cast<const __bf16*>(q_rope.data_ptr());
     p.kv = static_cast<const uint8_t*>(kv.data_ptr());
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
-    p.kv_bytes = static_cast<uint32_t>(kv.size(0) * stride);
+    p.kv_bytes = static_cast<uint32_t>(span);
     p.out = static_cast<__bf16*>(out.data_ptr());
     p.lse = static_cast<float*>(lse.data_ptr());
     p.sqn_t = q_nope.stride(0);

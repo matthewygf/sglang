@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import torch
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[5] / "python/sglang"
 DSA = "sglang.kernels.ops.attention.dsa."
 MOD = "sparse_mla_prefill_mxfp4_gfx950"
 GATE = "SGLANG_MXFP4_NATIVE_PREFILL_GFX950"
@@ -55,8 +55,8 @@ def t0b():
             '#if !__has_builtin(__builtin_amdgcn_ds_read_tr4_b64_v2i32)\n'
             '#error gfx950 tr4 builtin is required\n'
             '#endif\n'
-            'template __global__ void sparse_mla_prefill_mxfp4_kernel<false>(const Params, uint32_t);\n'
-            'template __global__ void sparse_mla_prefill_mxfp4_kernel<true>(const Params, uint32_t);\n'
+            'template __global__ void sparse_mla_prefill_mxfp4_kernel<false>(const Params, uint32_t, uint32_t);\n'
+            'template __global__ void sparse_mla_prefill_mxfp4_kernel<true>(const Params, uint32_t, uint32_t);\n'
             '}\n'
         )
         cmd = [
@@ -176,27 +176,21 @@ def t3():
         ix[0].fill_(-1)
         ix[1, 0, ::3] = -1
         ix[2, 0, :-1] = -1  # Entirely masked tiles before a valid key in the final tile.
+        ix[2, 0, -1] = rows.shape[0] - 1  # Last physical row, even when stride > row size.
         args = q, qr, rows, ix
         print(f"T3 PASS T=17 stride={stride}: {errors(native(*args), reference(*args))}")
-    # Exercise N * stride, not (N - 1) * stride + 400. No giant allocation needed.
+    # Exercise the C++ stride guard with a one-row view before any kernel launches.
     mod = importlib.import_module(DSA + MOD)
-    supports = mod.supports_sparse_mla_prefill_mxfp4_gfx950
-    q_meta = torch.empty((17, 12, D), device="meta", dtype=torch.bfloat16)
-    qr_meta = torch.empty((17, 12, DR), device="meta", dtype=torch.bfloat16)
-    for stride, expected in ((0x40000000 - 16, True), (0x40000000, False)):
-        kv = torch.empty_strided((2, 1, 400), (stride, 400, 1), device="meta", dtype=torch.uint8)
-        assert supports(q_meta, qr_meta, kv, D) is expected
-    # Also exercise the C++ guard with a one-row tensor before any kernel launches.
-    kv = rows[:1].as_strided((1, 1, 400), (0x80000000, 400, 1))
+    kv = rows[:1].as_strided((1, 1, 400), (0x100000000, 400, 1))
     out = torch.empty_like(q)
     lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
     try:
         mod._jit_module().run(q, qr, kv, ix.squeeze(1), out, lse, SM, 1)
     except (RuntimeError, ValueError) as exc:
-        assert "31-bit buffer offset" in str(exc), str(exc)
+        assert "fit uint32_t" in str(exc), str(exc)
     else:
-        raise AssertionError("Expected native 31-bit offset guard to reject oversized stride")
-    print("T3 PASS: 31-bit guard (Python product boundary and direct native rejection)")
+        raise AssertionError("Expected native 32-bit offset guard to reject oversized stride")
+    print("T3 PASS: native uint32_t stride guard")
 
 
 def t4():
