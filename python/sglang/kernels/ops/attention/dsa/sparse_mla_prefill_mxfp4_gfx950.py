@@ -98,9 +98,7 @@ def sparse_mla_prefill_mxfp4_gfx950(
 
 def sparse_mla_mxfp4_decode_splits(rows: int, topk: int = 2048) -> int:
     """Choose split-key CTAs for MXFP4, bounded by the number of 32-key tiles."""
-    if rows <= 6:
-        splits = 32
-    elif rows <= 12:
+    if rows <= 12:
         splits = 16
     elif rows <= 128:
         splits = 8

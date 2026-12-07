@@ -195,7 +195,7 @@ class TestNativeMxfp4Cpu(unittest.TestCase):
                         out.shape[1:],
                     )
                     if expected:
-                        splits = 32 if bs <= 6 else 16 if bs <= 12 else 8
+                        splits = 16 if bs <= 12 else 8
                         native.assert_called_once_with(
                             q, qr, kv, table, 0.125, splits, d_v=512, return_lse=False
                         )

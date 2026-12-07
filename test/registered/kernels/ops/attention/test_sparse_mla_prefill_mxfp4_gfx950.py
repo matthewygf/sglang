@@ -265,8 +265,8 @@ def t5():
         run.assert_called_once_with(q, qr, kv, ix, SM, d_v=D, return_lse=True)
         run.reset_mock()
         for rows, splits in [
-            (1, 32),
-            (6, 32),
+            (1, 16),
+            (6, 16),
             (7, 16),
             (12, 16),
             (13, 8),
