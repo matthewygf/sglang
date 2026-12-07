@@ -117,6 +117,18 @@ def measure(arms, eviction):
             for graph in graphs.values():
                 graph.replay()
 
+        # Check replay outputs before collecting any timing samples.
+        values = {}
+        for name, result in outputs.items():
+            out = result[0] if isinstance(result, tuple) else result
+            if not torch.isfinite(out).all().item() or not out.any().item():
+                raise RuntimeError(f"{name}: non-finite or all-zero output")
+            values[name] = out
+        max_abs_diff = (
+            (values["400B HIP"].float() - values["400B Triton"].float())
+            .abs().max().item()
+        )
+
         names = list(graphs)
         events = {name: [] for name in names}
         for i in range(SAMPLES):
@@ -131,10 +143,12 @@ def measure(arms, eviction):
                 end.record(stream)
                 events[name].append((start, end))
     stream.synchronize()
-    return {
+    timings = {
         name: [1000 * start.elapsed_time(end) for start, end in pairs]
         for name, pairs in events.items()
     }
+
+    return timings, max_abs_diff
 
 
 @torch.inference_mode()
@@ -157,14 +171,16 @@ def run():
     )
     kv4, kv8 = make_pools(device, rng)
     eviction = torch.zeros(EVICT_BYTES // 4, device=device, dtype=torch.int32)
-    print("heads,prefix,batch,arm,median_us,p95_us", flush=True)
+    print("heads,prefix,batch,arm,p50_us,p95_us,min_us,max_us,mxfp4_max_abs_diff", flush=True)
     for heads, prefix in ((12, TOPK), (96, 256), (96, TOPK)):
         for bs in BATCHES:
             arms = make_arms(device, rng, kv4, kv8, heads, bs, prefix)
-            for name, samples in measure(arms, eviction).items():
+            timings, max_abs_diff = measure(arms, eviction)
+            for name, samples in timings.items():
                 p95 = sorted(samples)[math.ceil(0.95 * len(samples)) - 1]
                 print(
-                    f"{heads},{prefix},{bs},{name},{statistics.median(samples):.3f},{p95:.3f}",
+                    f"{heads},{prefix},{bs},{name},{statistics.median(samples):.3f},{p95:.3f},"
+                    f"{min(samples):.3f},{max(samples):.3f},{max_abs_diff:.6g}",
                     flush=True,
                 )
 

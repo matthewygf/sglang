@@ -1,7 +1,7 @@
 """Option B prefill checks. Default: CPU-only T0a/T0b in the pinned GPU-free image.
 
 Expose this checkout as `sglang` on PYTHONPATH. T5 is a CPU dispatch check; GPU tests are explicit:
-  --test T1 T2 T3 T4 bench
+  --test T1 T2 T3 T4 T_high_offset bench
 """
 
 import argparse
@@ -193,6 +193,23 @@ def t3():
     print("T3 PASS: native uint32_t stride guard")
 
 
+def t_high_offset():
+    from test_sparse_mla_decode_mxfp4_gfx950 import high_offset_rows
+
+    rows = high_offset_rows()
+    q = torch.zeros((3, 12, D), device=rows.device, dtype=torch.bfloat16)
+    qr = q.new_zeros((3, 12, DR))
+    ix = torch.full((3, 1, 65), -1, device=rows.device, dtype=torch.int32)
+    ix[0, 0, 0] = 1
+    ix[1, 0, -1] = 2
+    args = q, qr, rows, ix
+    want = reference(*args)
+    for splits in (None, 2):
+        for actual, expected in zip(native(*args, splits=splits), want):
+            torch.testing.assert_close(actual, expected.to(actual.dtype), rtol=0, atol=0)
+    print("T_high_offset PASS: native prefill matches dense at uint32 KV offsets with -1 slots")
+
+
 def t4():
     q, qr, kv, ix = inputs(17, 16, 97, stride=416)
     ix[0].fill_(-1)
@@ -305,7 +322,7 @@ def benchmark():
 
 
 def main():
-    tests = dict(T0a=t0a, T0b=t0b, T1=t1, T2=t2, T3=t3, T4=t4, T5=t5, bench=benchmark)
+    tests = dict(T0a=t0a, T0b=t0b, T1=t1, T2=t2, T3=t3, T4=t4, T5=t5, T_high_offset=t_high_offset, bench=benchmark)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", nargs="+", choices=tests, default=["T0a", "T0b"])
     opts = parser.parse_args()

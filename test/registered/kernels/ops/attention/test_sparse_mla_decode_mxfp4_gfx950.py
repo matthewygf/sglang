@@ -3,7 +3,7 @@
 Run T0c with TRITON_INTERPRET=1 (set before importing Triton).
 
 Run against an importable copy of this tree as `sglang` (e.g. a symlink in
-PYTHONPATH). GPU tests are explicitly selected: --test T1 T2 T3 T4 T5 bench.
+PYTHONPATH). GPU tests are explicitly selected: --test T1 T2 T3 T4 T5 T_high_offset bench.
 T1 can be rerun after flipping the header's kQkLayoutN (use a fresh JIT cache).
 For T6: torchrun --nproc-per-node=8 test_sparse_mla_decode_mxfp4_gfx950.py --test T6
 """
@@ -288,6 +288,34 @@ def t2():
     print("T2 PASS: native V unpack + unit-weight PV bit-exact at strides 400/416")
 
 
+def high_offset_rows():
+    # Include the entire final 400-byte row in the SRD span. The larger
+    # 0x7FFFFFF0 stride would put the end of row 2 past UINT32_MAX.
+    stride = 0x7FFFFF30
+    span = 2 * stride + 400
+    assert 0x80000000 < span <= 0xFFFFFFFF
+    backing = torch.empty(span, device="cuda", dtype=torch.uint8)
+    rows = backing.as_strided((3, 1, 400), (stride, 400, 1))
+    rows[..., :256].copy_(
+        torch.tensor([0x11, 0x22, 0x33], device="cuda", dtype=torch.uint8)[:, None, None]
+    )
+    rows[..., 256:272].fill_(127)
+    rows[..., 272:].zero_()
+    return rows
+
+
+def t_high_offset():
+    rows = high_offset_rows()
+    q = torch.zeros((2, 16, D), device=rows.device, dtype=torch.bfloat16)
+    qr = q.new_zeros((2, 16, DR))
+    ix = torch.tensor([1, 2], device=rows.device, dtype=torch.int32).view(2, 1, 1)
+    lengths = torch.ones(2, device=rows.device, dtype=torch.int32)
+    args = q, qr, rows, ix, lengths
+    for actual, expected in zip(native(*args, splits=1), reference(*args)):
+        torch.testing.assert_close(actual, expected.to(actual.dtype), rtol=0, atol=0)
+    print("T_high_offset PASS: native decode matches dense at uint32 KV offsets")
+
+
 def t3():
     for R in (32, 192, 288):
         for stride in (400, 416):
@@ -406,7 +434,7 @@ def benchmark():
 
 
 def main():
-    tests = dict(T0a=t0a, T0b=t0b, T0c=t0c, T1=t1, T2=t2, T3=t3, T4=t4, T5=t5, T6=t6, bench=benchmark)
+    tests = dict(T0a=t0a, T0b=t0b, T0c=t0c, T1=t1, T2=t2, T3=t3, T4=t4, T5=t5, T6=t6, T_high_offset=t_high_offset, bench=benchmark)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", nargs="+", choices=tests, default=["T0a", "T0b", "T0c"])
     args = parser.parse_args()

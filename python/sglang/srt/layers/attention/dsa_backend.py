@@ -4289,6 +4289,7 @@ class DeepseekSparseAttnBackend(
 
         # Option A: the split prefill kernel accepts all 12 local decode heads
         # directly, including the -1 padding in the physical page table.
+        is_gfx950 = False
         if (
             self.attn_dcp_size == 1
             and self.dsa_kv_cache_store_mxfp4
@@ -4300,9 +4301,17 @@ class DeepseekSparseAttnBackend(
             and page_table_1.device == q_nope.device
             and torch.version.hip
             and q_nope.device.type == "cuda"
-            and torch.cuda.get_device_properties(q_nope.device).gcnArchName.split(":")[0]
-            == "gfx950"
         ):
+            device = q_nope.device
+            cache = getattr(self, "_is_gfx950_cache", None)
+            if cache is None:
+                cache = self._is_gfx950_cache = {}
+            if device not in cache:
+                props = torch.cuda.get_device_properties(device)
+                cache[device] = props.gcnArchName.split(":")[0] == "gfx950"
+            is_gfx950 = cache[device]
+
+        if is_gfx950:
             from sglang.kernels.ops.attention.dsa.sparse_mla_prefill_mxfp4_gfx950 import (
                 sparse_mla_mxfp4_decode_splits,
                 sparse_mla_split_mxfp4_gfx950,
