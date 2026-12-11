@@ -88,6 +88,25 @@ __global__ __launch_bounds__(kThreads) void sparse_mla_prefill_mxfp4_kernel(
     ntiles = max(0, min(ntiles - j0, p.tiles_per_split));
   }
   const int32_t* idx_row = p.idx + static_cast<int64_t>(t) * p.topk;
+  if (ntiles > 0) {
+    const int k_start = j0 * kKeys;
+    const int k_end = min(k_start + ntiles * kKeys, p.topk);
+    int last_tile = -1;
+    for (int k = k_start + tid; k < k_end; k += kThreads) {
+      if (static_cast<uint32_t>(idx_row[k]) < kv_rows)
+        last_tile = (k - k_start) / kKeys;
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1)
+      last_tile = max(last_tile, __shfl_xor(last_tile, off, 64));
+    if (l == 0) reinterpret_cast<int*>(&s_red[w][0][0])[0] = last_tile;
+    lds_barrier();
+    int max_t = reinterpret_cast<const int*>(&s_red[0][0][0])[0];
+#pragma unroll
+    for (int ww = 1; ww < kWaves; ++ww)
+      max_t = max(max_t, reinterpret_cast<const int*>(&s_red[ww][0][0])[0]);
+    ntiles = max_t + 1;
+  }
 
   // Q^T as the QK B operand: col = head n, k = dims (g * 8 + j) of each 32-dim step.
   const bf16x8 zero8 = {};
