@@ -16,6 +16,9 @@ from sglang.srt.disaggregation.utils import MetadataBuffers, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import request_retirer as retirer_mod
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -46,8 +49,13 @@ from sglang.test.mori_stub import (
     open_mori_sender,
     run_mori_transfer_worker,
 )
-from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.scheduler_test_utils import (
+    FakeReq,
+    empty_request_lists,
+    idle_sampling_params_pool,
+    release_only_retirer,
+)
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -817,6 +825,110 @@ class TestMoriFailedChunkSettlement(CustomTestCase):
                 self.assertEqual(sender.source_quiescent(), not quarantined)
                 self.assertEqual(mgr.has_unquiesced_source_leases(), quarantined)
                 self.assertEqual(bool(mgr._live_handles), quarantined)
+
+
+class _ChunkedReq(FakeReq):
+    """A request in the chunked slot with one launched step in flight; only the
+    fields the abort and release paths touch."""
+
+    request_finish = Req.request_finish
+    clear_requested_finish = Req.clear_requested_finish
+    finish_outside_step = Req.finish_outside_step
+    to_finish = finished_reason = discard_output_reason = None
+    prefill_weight_versions = cache_request_handle = None
+    pending_bootstrap = pp_linker_verdict_pending = return_logprob = False
+
+    def __init__(self, sender):
+        super().__init__(
+            rid="chunked-prefill",
+            bootstrap_room=sender.bootstrap_room,
+            disagg_kv_sender=sender,
+            kv=SimpleNamespace(
+                holds_kv=True, holds_mamba=False, retraction_backup=None
+            ),
+            metadata_buffer_index=7,
+            inflight_steps=1,
+            output_ids=[],
+            weight_version_events=[],
+            time_stats=Mock(),
+        )
+
+    def finished(self):
+        return self.finished_reason is not None
+
+
+def _list_kind(req):
+    return None if req.owner_list is None else req.owner_list.kind
+
+
+class TestHeldChunkedAbort(CustomTestCase):
+    """A chunked prefill aborted with a step in flight is held in PD_RELEASING:
+    its rows stay until that step ends too, and the step's late result neither
+    releases nor answers it again."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology(disaggregation_mode="prefill"))
+        world_size = patch.object(torch.distributed, "get_world_size", return_value=1)
+        world_size.start()
+        self.addCleanup(world_size.stop)
+
+    def _scheduler(self, req):
+        sched = Scheduler.__new__(Scheduler)
+        sched.enable_unified_cache_external_linker = False
+        empty_request_lists(sched)
+        move([req], sched.chunked_reqs)
+        sched._pending_chunked_abort_req = req
+        sched._pending_chunked_abort_reason = None
+        sched.attn_cp_cpu_group = sched.attn_tp_cpu_group = object()
+        sched.req_to_metadata_buffer_idx_allocator = Mock()
+        sched.tree_cache = Mock()
+        sched.beam_coordinator = Mock()
+        sched.ipc_channels = Mock()
+        sched.output_streamer = Mock()
+        sched.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        sched.mm_receiver = None
+        sched.rust_server = None
+        sched.scheduler_stage_metrics = None
+        sched.sampling_params_pool = idle_sampling_params_pool()
+        sched.init_request_retirer()
+        return sched
+
+    def test_a_held_chunked_abort_waits_for_its_step_and_ignores_the_late_result(self):
+        mgr = mori_prefill_manager(FakeNativeEngine())
+        req = _ChunkedReq(open_mori_sender(mgr, 7))
+        sched = self._scheduler(req)
+        answers = sched.ipc_channels.send_to_tokenizer.send_output
+
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache") as release_kv,
+        ):
+            sched.process_pending_chunked_abort()
+            self.assertEqual(_list_kind(req), ListKind.PD_RELEASING)
+            self.assertEqual(answers.call_count, 1)
+            self.assertTrue(req.disagg_kv_sender.source_quiescent())
+            sched.process_disagg_prefill_transfer_queue()
+            self.assertEqual(_list_kind(req), ListKind.PD_RELEASING)
+
+            self.assertFalse(sched._retire_aborted_prefill_result(req))
+            self.assertEqual(answers.call_count, 1)
+            release_kv.assert_not_called()
+
+            ScheduleBatch.drop_inflight_step(SimpleNamespace(launched_reqs=(req,)))
+            sched.process_disagg_prefill_transfer_queue()
+
+        self.assertIsNone(req.owner_list)
+        release_kv.assert_called_once()
+        sched.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(7)
 
 
 if __name__ == "__main__":

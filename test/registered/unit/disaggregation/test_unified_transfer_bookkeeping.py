@@ -172,6 +172,7 @@ class TestMoriSendCompletion(CustomTestCase):
                 mgr = mori_prefill_manager(native, num_layers=2, rdma_only=rdma_only)
                 sender = open_mori_sender(mgr, 7)
                 queued_before = sender.source_send_count()
+                peer = prefill._send_peer(sender)
                 sender.send(np.array([1, 2], dtype=np.int32))
                 # Skipped once the room failed.
                 sender.send(np.array([3, 4], dtype=np.int32))
@@ -182,6 +183,7 @@ class TestMoriSendCompletion(CustomTestCase):
                 self.assertFalse(sender.source_send_done(queued_before))
                 sender.clear()
                 self.assertFalse(sender.source_send_done(queued_before))
+                self.assertFalse(prefill._send_done(peer))
                 successor = open_mori_sender(mgr, 7)
                 self.assertEqual(mgr.send_counts(7), (0, 0))
                 self.assertTrue(
@@ -191,6 +193,21 @@ class TestMoriSendCompletion(CustomTestCase):
                 drain_mori_failures(mgr)
                 # Off RDMA the raise may hide a posted write: pinned for good.
                 self.assertEqual(sender.source_send_done(queued_before), rdma_only)
+                self.assertEqual(prefill._send_done(peer), rdma_only)
+                # So a page move under it raises at once, not feeds the watchdog.
+                heartbeat = mock.Mock()
+                waiter = NetworkTransferWaiter(
+                    prefill._send_done,
+                    (),
+                    is_quarantined=prefill._send_quarantined,
+                    heartbeat=heartbeat,
+                )
+                if rdma_only:
+                    waiter([SimpleNamespace(peer=peer)])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "quarantined"):
+                        waiter([SimpleNamespace(peer=peer)])
+                heartbeat.assert_not_called()
 
 
 class TestNetworkTransferWaiter(CustomTestCase):
@@ -221,6 +238,32 @@ class TestNetworkTransferWaiter(CustomTestCase):
             for listed in ([a, b, a], [b, a]):
                 waiter(listed)
         self.assertEqual(reduced, [[1], [1]])
+
+    def test_a_quarantine_on_any_rank_fails_the_wait_on_every_rank_at_once(self):
+        """A quarantined transfer never ends: in the round any rank sees one,
+        every rank raises rather than wait, or feed the watchdog, forever."""
+        heartbeat = mock.Mock()
+        waiter = NetworkTransferWaiter(
+            lambda peer: False,
+            (object(),),
+            is_quarantined=lambda peer: peer == "pinned",
+            heartbeat=heartbeat,
+        )
+        # The other rank's (done, nothing quarantined) flags.
+        for peer, other_rank in (("pinned", [0, 1]), ("running", [0, 0])):
+            with (
+                self.subTest(peer),
+                mock.patch.object(
+                    utils_mod,
+                    "all_reduce_flags",
+                    lambda flags, group, op: [
+                        min(f, o) for f, o in zip(flags, other_rank)
+                    ],
+                ),
+                self.assertRaisesRegex(RuntimeError, "quarantined source transfer"),
+            ):
+                waiter([SimpleNamespace(peer=peer)])
+        heartbeat.assert_not_called()
 
 
 def _agreeing_rank(rank, path, out):

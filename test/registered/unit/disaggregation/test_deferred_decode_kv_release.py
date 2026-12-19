@@ -36,13 +36,16 @@ from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
 from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import request_retirer as retirer_mod
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
     move,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mori_stub import (
     FakeNativeEngine,
@@ -54,12 +57,13 @@ from sglang.test.mori_stub import (
 )
 from sglang.test.scheduler_test_utils import (
     FakeReq,
+    empty_request_lists,
     leaving_retirer,
     release_only_retirer,
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=17, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 ABORT_GENERATION = 7
 
@@ -1202,6 +1206,139 @@ class TestMoriStaleLifecycle(CustomTestCase):
         # The owner's failed write still poisons the room's ABORT.
         self._abort(mgr)
         mgr._send_abort_ack.assert_not_called()
+
+
+class _ConsensusStore(dict):
+    """PP0's PPConsensusStore: its own reports, and PP1's last replicated ones,
+    which lag PP1's own pops."""
+
+    def __init__(self):
+        super().__init__()
+        self.published = []
+        self.stage_reports = {}
+
+    def __setitem__(self, key, value):
+        if key not in self.published:
+            self.published.append(key)
+        super().__setitem__(key, value)
+
+    def collect(self, key):
+        return [self.get(key), self.stage_reports.get(key)]
+
+
+class _LeaseSender(_TestSender):
+    """A source-lease sender whose posted writes settle when the test says."""
+
+    def __init__(self, quiescent):
+        self.kv_mgr = SimpleNamespace(
+            tracks_source_leases=True, awaits_dequeued_chunk=lambda room: False
+        )
+        self.bootstrap_room = 7
+        self._quiescent = quiescent
+
+    def source_quiescent(self):
+        return self._quiescent()
+
+
+def _held_sources_scheduler(*, group=None, store=None):
+    """A prefill scheduler with only what ending a failed transfer and polling
+    PD_RELEASING touch."""
+    sched = Scheduler.__new__(Scheduler)
+    empty_request_lists(sched)
+    sched.attn_cp_cpu_group = sched.attn_tp_cpu_group = group
+    sched.request_retirer = leaving_retirer()
+    sched.req_to_metadata_buffer_idx_allocator = MagicMock()
+    sched.disagg_prefill_bootstrap_queue = SimpleNamespace(
+        kv_manager=SimpleNamespace(request_status=store)
+    )
+    sched.pp_group = MagicMock()
+    sched.pp_group.send_object.return_value = []
+    sched.pp_source_release_send_window = PPSyncSendWindow(1)
+    sched.scheduler_stage_metrics = None
+    return sched
+
+
+def _end_failed_transfer(sched, rid, *, quiescent):
+    """A request whose transfer failed, ended as the transfer queue ends it."""
+    req = FakeReq(
+        rid=rid,
+        bootstrap_room=7,
+        inflight_steps=0,
+        metadata_buffer_index=-1,
+        disagg_kv_sender=_LeaseSender(quiescent),
+    )
+    sched._release_failed_transfer_req(req)
+    return req
+
+
+def _released(sched):
+    return [c.args[0] for c in sched.request_retirer.release.call_args_list]
+
+
+class TestPrefillSourceReleaseConsensus(CustomTestCase):
+    """Every prefill rank and PP stage frees a held request's rows together, and
+    only once each one's posted writes stopped reading them."""
+
+    def test_two_rank_source_release_consensus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp.spawn(
+                _run_source_release_consensus,
+                args=(str(Path(tmp) / "rendezvous"),),
+                nprocs=2,
+                join=True,
+            )
+
+    def test_a_reused_rid_and_room_never_reads_another_holds_pp_report(self):
+        """A PP report names one hold: two holds of one rid and room, at once or
+        one after the other, never release on a PP1 report for the other,
+        including one PP1 already popped that has not reached PP0 yet."""
+        store = _ConsensusStore()
+        sched = _held_sources_scheduler(store=store)
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0),
+            patch.object(dist, "get_world_size", return_value=1),
+        ):
+            first = _end_failed_transfer(sched, "r", quiescent=lambda: True)
+            _end_failed_transfer(sched, "r", quiescent=lambda: True)
+            sched.process_disagg_prefill_transfer_queue()
+            self.assertEqual(_released(sched), [])
+            store.stage_reports[store.published[0]] = 1
+            sched.process_disagg_prefill_transfer_queue()
+            self.assertEqual(_released(sched), [first])
+            _end_failed_transfer(sched, "r", quiescent=lambda: True)
+            sched.process_disagg_prefill_transfer_queue()
+
+        self.assertEqual(_released(sched), [first])
+
+
+def _run_source_release_consensus(rank: int, rendezvous: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        sched = _held_sources_scheduler(group=dist.group.WORLD)
+        # Settled on rank 0 only, until the second poll.
+        settled = {"lagging": rank == 0}
+        observations = []
+        with get_parallel().override(pp_size=1):
+            _end_failed_transfer(sched, "lagging", quiescent=lambda: settled["lagging"])
+            _end_failed_transfer(sched, "ready", quiescent=lambda: True)
+            sched.process_disagg_prefill_transfer_queue()
+            observations.append([req.rid for req in _released(sched)])
+            settled["lagging"] = True
+            sched.process_disagg_prefill_transfer_queue()
+            observations.append([req.rid for req in _released(sched)])
+
+        results = [None, None]
+        dist.all_gather_object(results, observations)
+        expected = [["ready"], ["ready", "lagging"]]
+        assert results == [expected, expected], results
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
