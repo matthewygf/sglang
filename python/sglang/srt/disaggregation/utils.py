@@ -320,19 +320,22 @@ class NetworkTransferWaiter:
     MIN-reduced over ``groups``, so all ranks return in the same round whatever
     order they list the transfers in. ``done`` polls the transfer, so one that
     fails at its protocol's timeout ends the wait like one that succeeds; the
-    wait itself only warns. Between rounds it sleeps, releasing the GIL the
-    engine's threads report through."""
+    wait itself only warns. One that ``is_quarantined`` never ends, so every
+    rank raises together instead. Between rounds it sleeps, releasing the GIL
+    the engine's threads report through."""
 
     def __init__(
         self,
         done: Callable[[Any], bool],
         groups: Sequence[Optional[dist.ProcessGroup]],
         *,
+        is_quarantined: Optional[Callable[[Any], bool]] = None,
         heartbeat: Optional[Callable[[], None]] = None,
         interval: float = 0.0005,
         report_after: float = 10.0,
     ):
         self._done = done
+        self._is_quarantined = is_quarantined
         self._groups = [g for g in groups if g is not None]
         self._heartbeat = heartbeat
         self._interval = interval
@@ -344,8 +347,15 @@ class NetworkTransferWaiter:
         while True:
             local = [bool(self._done(t.peer)) for t in transfers]
             flags = [int(all(local))]
+            if self._is_quarantined is not None:
+                quarantined = any(self._is_quarantined(t.peer) for t in transfers)
+                flags.append(int(not quarantined))
             for group in self._groups:
                 flags = all_reduce_flags(flags=flags, group=group, op=dist.ReduceOp.MIN)
+            if len(flags) > 1 and not flags[1]:
+                raise RuntimeError(
+                    "Unified memory page move blocked by quarantined source transfer"
+                )
             if flags[0]:
                 return
             if self._heartbeat is not None:

@@ -3300,6 +3300,11 @@ class CommonKVSender(BaseKVSender):
         longer reads its rows, under source-lease tracking."""
         return True
 
+    def source_send_quarantined(self) -> bool:
+        """Whether a write of this sender may be in flight untracked, pinning
+        its rows for good, under source-lease tracking."""
+        return False
+
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
             return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)

@@ -169,6 +169,7 @@ class TestMoriSendCompletion(CustomTestCase):
                 mgr = mori_prefill_manager(native, num_layers=2, rdma_only=rdma_only)
                 sender = open_mori_sender(mgr, 7)
                 queued_before = sender.source_send_count()
+                peer = prefill._send_peer(sender)
                 sender.send(np.array([1, 2], dtype=np.int32))
                 # Skipped once the room failed.
                 sender.send(np.array([3, 4], dtype=np.int32))
@@ -179,6 +180,7 @@ class TestMoriSendCompletion(CustomTestCase):
                 self.assertFalse(sender.source_send_done(queued_before))
                 sender.clear()
                 self.assertFalse(sender.source_send_done(queued_before))
+                self.assertFalse(prefill._send_done(peer))
                 successor = open_mori_sender(mgr, 7)
                 self.assertEqual(mgr.send_counts(7), (0, 0))
                 self.assertTrue(
@@ -188,6 +190,21 @@ class TestMoriSendCompletion(CustomTestCase):
                 drain_mori_failures(mgr)
                 # Off RDMA the raise may hide a posted write: pinned for good.
                 self.assertEqual(sender.source_send_done(queued_before), rdma_only)
+                self.assertEqual(prefill._send_done(peer), rdma_only)
+                # So a page move under it raises at once, not feeds the watchdog.
+                heartbeat = mock.Mock()
+                waiter = NetworkTransferWaiter(
+                    prefill._send_done,
+                    (),
+                    is_quarantined=prefill._send_quarantined,
+                    heartbeat=heartbeat,
+                )
+                if rdma_only:
+                    waiter([SimpleNamespace(peer=peer)])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "quarantined"):
+                        waiter([SimpleNamespace(peer=peer)])
+                heartbeat.assert_not_called()
 
 
 class TestNetworkTransferWaiter(CustomTestCase):
@@ -221,8 +238,10 @@ class TestNetworkTransferWaiter(CustomTestCase):
 
 
 def _agreeing_rank(rank, path, out):
-    """One rank of a two-rank group: rank 1's engine finishes later. Each rank
-    records how many of its own rounds said done before the waiter returned."""
+    """One rank of a two-rank attention TP group: rank 1's engine finishes
+    later. Each rank records how many of its own rounds said done before the
+    waiter returned; then, with only rank 1's send quarantined, how many rounds
+    it polled before raising, what it raised and whether it fed the watchdog."""
     import torch.distributed as dist
 
     dist.init_process_group(
@@ -238,7 +257,30 @@ def _agreeing_rank(rank, path, out):
             return rounds[-1]
 
         NetworkTransferWaiter(done, (dist.group.WORLD,))([SimpleNamespace(peer=0)])
-        out.put((rank, len(rounds), sum(rounds), time.monotonic() - start))
+        elapsed = time.monotonic() - start
+
+        polls = []
+        heartbeat = mock.Mock()
+        waiter = NetworkTransferWaiter(
+            lambda peer: polls.append(peer) or False,
+            (dist.group.WORLD,),
+            is_quarantined=lambda peer: rank == 1,
+            heartbeat=heartbeat,
+        )
+        try:
+            waiter([SimpleNamespace(peer=0)])
+            raised = None
+        except RuntimeError as error:
+            raised = str(error)
+        out.put(
+            (
+                rank,
+                len(rounds),
+                sum(rounds),
+                elapsed,
+                (len(polls), raised, heartbeat.call_count),
+            )
+        )
     finally:
         dist.destroy_process_group()
 
@@ -246,7 +288,9 @@ def _agreeing_rank(rank, path, out):
 class TestWaiterAgreesAcrossRanks(CustomTestCase):
     def test_every_rank_returns_in_the_same_round(self):
         """A rank whose engine is done keeps waiting until every rank's is:
-        the ranks keep one layout, so they must leave a wait together."""
+        the attention TP ranks keep one layout, so they must leave a wait
+        together. A quarantined send never ends, so a quarantine on any rank
+        fails the wait on every rank in the same round, without a heartbeat."""
         import multiprocessing as mp
         import os
         import tempfile
@@ -264,11 +308,16 @@ class TestWaiterAgreesAcrossRanks(CustomTestCase):
             results = sorted(out.get(timeout=60) for _ in procs)
             for proc in procs:
                 proc.join(timeout=60)
-        (_, rounds0, done0, _), (_, rounds1, done1, _) = results
+        (_, rounds0, done0, _, quarantine0), (_, rounds1, done1, _, quarantine1) = (
+            results
+        )
         self.assertEqual(rounds0, rounds1, "the ranks left after different rounds")
         self.assertEqual(done0, rounds0)
         self.assertGreater(rounds0, 1, "rank 0 left before rank 1 was done")
         self.assertEqual(done1, 1, "rank 1 left on its first done round")
+        raised = "Unified memory page move blocked by quarantined source transfer"
+        self.assertEqual(quarantine0, (1, raised, 0))
+        self.assertEqual(quarantine1, (1, raised, 0))
 
 
 class _Clock:

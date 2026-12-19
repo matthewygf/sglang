@@ -251,6 +251,7 @@ class MoriKVManager(CommonKVManager):
     supports_role_switch = True
     # The ABORT ack is held until the transfer worker or drainer quiesces the room.
     supports_deferred_decode_kv_release = True
+    tracks_source_leases = True
 
     # The bootstrap socket carries several message kinds, so the status message
     # is tagged. Mori has always shipped the failure reason with it.
@@ -2232,6 +2233,10 @@ class MoriKVSender(CommonKVSender):
             if record.stopped or record.quarantined:
                 return record.is_quiescent
             return record.queued <= queued_before or record.finished > queued_before
+
+    def source_send_quarantined(self) -> bool:
+        with self.kv_mgr._source_lock:
+            return self._send_record.quarantined
 
     def _stop_record(self) -> None:
         with self.kv_mgr._source_lock:
