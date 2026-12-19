@@ -517,7 +517,7 @@ ARG ENABLE_MORI=0
 ARG NIC_BACKEND=none
 
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
-ARG MORI_COMMIT="f39fa765e897c95995957d0518908cc982a88fc2"
+ARG MORI_COMMIT="5752218227e64f231fa30b1e406abe4969e54543"
 
 # NIXL (upstream ai-dynamo/nixl) — KV transfer backend for prefill/decode disaggregation.
 # Built from source for ROCm; needs UCX built --with-rocm (built here from openucx).

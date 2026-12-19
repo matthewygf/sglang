@@ -39,8 +39,11 @@ DEEPSEEK_V4_FLASH_FP8_MODEL_PATH = os.environ.get(
 )
 SERVER_LAUNCH_TIMEOUT = 3600
 UMBP_SERVER_LAUNCH_TIMEOUT = 60
-UMBP_SERVER_READY_MARKER = (
-    "[StandaloneServer] data plane: concurrent reads (medium=DRAM)"
+# MoRI before and after ROCm/mori#907, which reworded the ready banner.
+UMBP_SERVER_READY_MARKERS = (
+    "[StandaloneServer] data plane: concurrent reads (medium=DRAM)",
+    "[StandaloneServer] data plane: concurrent reads and writes, unlocked lookups "
+    "(medium=DRAM)",
 )
 UMBP_DRAM_PAGE_SIZE = 2 * 1024 * 1024
 UMBP_DRAM_CAPACITY = 1 * 1024 * 1024 * 1024
@@ -146,9 +149,8 @@ class TestHiCacheStorageUMBPBackend(CustomTestCase):
                     f"(return code {cls.umbp_process.returncode}):\n"
                     f"{cls._umbp_log_tail()}"
                 )
-            if UMBP_SERVER_READY_MARKER in cls.umbp_log_path.read_text(
-                encoding="utf-8", errors="replace"
-            ):
+            log_text = cls.umbp_log_path.read_text(encoding="utf-8", errors="replace")
+            if any(marker in log_text for marker in UMBP_SERVER_READY_MARKERS):
                 return
             time.sleep(0.1)
 
