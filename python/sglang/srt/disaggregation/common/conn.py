@@ -283,6 +283,9 @@ class CommonKVManager(BaseKVManager):
     # without teardown never flips it.
     _stopped: bool = False
     defer_decode_allocation: bool = False
+    # Whether senders hold a source lease that alone proves no posted write
+    # still reads their rows; a failed or cleared room does not.
+    tracks_source_leases: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
@@ -850,6 +853,10 @@ class CommonKVManager(BaseKVManager):
         return self.deferred_bootstrap is not None and (
             self.deferred_bootstrap.awaits_release(bootstrap_room)
         )
+
+    def has_unquiesced_source_leases(self) -> bool:
+        """Whether a source lease still has writes that may read its rows."""
+        return False
 
     def staging_holds_success(self, bootstrap_room: int) -> bool:
         # With deferred allocation, also wait for worker cleanup (the zero
@@ -3257,6 +3264,11 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+
+    def source_quiescent(self) -> bool:
+        """Whether no write this sender posted can still read its source rows;
+        only meaningful when the manager tracks source leases."""
+        return True
 
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):

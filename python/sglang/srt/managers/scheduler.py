@@ -104,6 +104,7 @@ from sglang.srt.constrained.grammar_manager import GrammarManager
 from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
 from sglang.srt.disaggregation import role_switch
 from sglang.srt.disaggregation.checksum import KvChecksumComputer
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
@@ -1823,6 +1824,9 @@ class Scheduler(
         self.disagg_prefill_bootstrap_queue = None
         self.disagg_prefill_transfer_queue = IndexedReqList(
             ListKind.PD_SENDING, abort=self._abort_prefill_transfer
+        )
+        self.disagg_prefill_deferred_source_releases = IndexedReqList(
+            ListKind.PD_RELEASING
         )
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
@@ -4651,7 +4655,9 @@ class Scheduler(
             return False
         return True
 
-    def _abort_unavailable(self, req: Req, *, message: str) -> None:
+    def _abort_unavailable(
+        self, req: Req, *, message: str, release: bool = True
+    ) -> None:
         self.request_retirer.abort(
             req,
             reason=FINISH_ABORT(message, HTTPStatus.SERVICE_UNAVAILABLE),
@@ -4660,6 +4666,7 @@ class Scheduler(
                 "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
                 "message": message,
             },
+            release=release,
         )
         req.time_stats.trace_ctx.abort(abort_info={"reason": message})
 
@@ -4935,12 +4942,14 @@ class Scheduler(
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
         req.clear_requested_finish()
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.release_prefill_sender(req, abort_sender=True)
+        is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
+        held = is_prefill and self.release_prefill_sender(req, abort_sender=True)
         # A client abort leaves the message to the tokenizer.
         self.request_retirer.abort(
-            req, finished_reason=sent_reason and reason.to_json()
+            req, finished_reason=sent_reason and reason.to_json(), release=not held
         )
+        if held:
+            self._hold_prefill_source(req)
 
         self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
@@ -5686,9 +5695,11 @@ class Scheduler(
                 break
 
         for req in unschedulable:
-            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-                # As a queued abort: the sender goes before the KV it reads.
-                self.release_prefill_sender(req, abort_sender=True)
+            # As a queued abort: the sender goes before the KV it reads.
+            held = (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.release_prefill_sender(req, abort_sender=True)
+            )
             self._abort_unavailable(
                 req,
                 message=(
@@ -5696,7 +5707,10 @@ class Scheduler(
                     "pool only once memory held elsewhere is freed, and "
                     "nothing that holds memory will free it."
                 ),
+                release=not held,
             )
+            if held:
+                self._hold_prefill_source(req)
 
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()
@@ -5884,6 +5898,8 @@ class Scheduler(
             lists[ListKind.PD_ROOM_WAITERS] = (
                 self.disagg_prefill_bootstrap_queue.room_waiters
             )
+            # Ended, with rows held until the transfer source quiesces.
+            lists[ListKind.PD_RELEASING] = self.disagg_prefill_deferred_source_releases
         lists[ListKind.PD_SENDING] = self.disagg_prefill_transfer_queue
         if self.dllm_config is not None:
             # It also holds the requests the current round runs.
@@ -6807,10 +6823,14 @@ class Scheduler(
             # The acknowledgement is the probe's final output.
             record_send(probe, "health_check")
             # Released as _abort_waiting does, without an abort to the tokenizer.
-            if is_prefill:
-                self.release_prefill_sender(probe, abort_sender=True)
+            held = is_prefill and self.release_prefill_sender(
+                probe, abort_sender=True
+            )
             probe.finish_outside_step(FINISH_ABORT())
-            self.request_retirer.release(probe, checkpoint=False)
+            if held:
+                self._hold_prefill_source(probe)
+            else:
+                self.request_retirer.release(probe, checkpoint=False)
 
     def maybe_send_health_check_signal(self):
         if self.return_health_check_ipcs:
@@ -7059,6 +7079,16 @@ class Scheduler(
 
         if not for_health_check:
             idle &= not self.request_receiver.has_pending()
+            if (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self.disagg_prefill_bootstrap_queue is not None
+            ):
+                # A lease can outlive its request, e.g. pinned by a failed submit.
+                kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+                idle &= not (
+                    isinstance(kv_manager, CommonKVManager)
+                    and kv_manager.has_unquiesced_source_leases()
+                )
             if self.uocr_runtime is not None:
                 idle &= not self.uocr_runtime.blocks_flush(
                     ignore_waiting=ignore_waiting
@@ -7448,15 +7478,19 @@ class Scheduler(
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
         for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
-            if is_prefill:
-                # A PD prefill request may hold KV its sender still reads; abort
-                # the sender before that KV is freed.
-                self.release_prefill_sender(req, abort_sender=True)
+            # A PD prefill request may hold KV its sender still reads; abort
+            # the sender before that KV is freed.
+            held = is_prefill and self.release_prefill_sender(req, abort_sender=True)
             # Without the initiator's reason the tokenizer falls back to a
             # generic abort message.
             self.request_retirer.abort(
-                req, finished_reason=recv_req.finished_reason, checkpoint=is_decode
+                req,
+                finished_reason=recv_req.finished_reason,
+                checkpoint=is_decode,
+                release=not held,
             )
+            if held:
+                self._hold_prefill_source(req)
             logger.debug(f"Abort queued request. {req.rid=}")
 
     def _abort_chunked(self, recv_req: AbortReq) -> None:

@@ -263,6 +263,7 @@ class TestReceiverControlMessages(CustomTestCase):
         prefill._peers = {}
         prefill.transport.import_registration = Mock()
         prefill.transfer_lock = threading.Lock()
+        prefill._submission_local = SimpleNamespace(statuses=None)
         prefill.request_status[17] = KVPoll.WaitingForInput
         prefill.send_kvcache = Mock(return_value=[])
         prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)

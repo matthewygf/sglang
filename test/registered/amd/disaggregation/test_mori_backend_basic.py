@@ -59,6 +59,7 @@ class TestMoriDCP(unittest.TestCase):
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.request_status = {7: mori_conn.KVPoll.WaitingForInput}
         manager.transfer_lock = threading.Lock()
+        manager._submission_local = SimpleNamespace(statuses=None)
         dst_indices = np.array([100, 200, 300], dtype=np.int32)
         manager.transfer_infos = {
             7: {

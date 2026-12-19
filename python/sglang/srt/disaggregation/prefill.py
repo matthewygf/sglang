@@ -76,6 +76,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_prefill_pp_sections,
     poll_and_all_reduce_transfer_release,
     poll_and_all_reduce_transfer_release_pp,
+    pp_sync_polls,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -596,6 +597,8 @@ def _send_peer(sender):
     how many sends of its room were queued before it."""
     if not isinstance(sender.kv_mgr, CommonKVManager):
         return None  # an engine without a transfer worker touches nothing later
+    if _tracks_source(sender):
+        return sender, sender.source_send_count()
     queued, _ = sender.kv_mgr.send_counts(sender.bootstrap_room)
     return sender, queued
 
@@ -606,6 +609,10 @@ def _send_done(peer) -> bool:
     if peer is None:
         return True
     sender, queued_before = peer
+    if _tracks_source(sender):
+        # The sender's own lease: a failed room's posted writes may still read,
+        # and a reused room's status and counts are another request's.
+        return sender.source_send_done(queued_before)
     manager, room = sender.kv_mgr, sender.bootstrap_room
     if manager.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
         # TODO(ch-wan): a failed or cleared room's send is released without
@@ -614,6 +621,20 @@ def _send_done(peer) -> bool:
         return True
     queued, finished = manager.send_counts(room)
     return queued <= queued_before or finished > queued_before
+
+
+def _tracks_source(sender) -> bool:
+    return isinstance(sender, CommonKVSender) and sender.kv_mgr.tracks_source_leases
+
+
+def _holds_source(req: Req) -> bool:
+    # Decided by the backend alone, so every rank holds the same requests.
+    return _tracks_source(req.disagg_kv_sender)
+
+
+def _source_release_key(req: Req) -> str:
+    # PPConsensusStore keys are int | str; a str key cannot collide with a room.
+    return f"source:{req.rid}"
 
 
 def _send_waiter(scheduler) -> NetworkTransferWaiter:
@@ -1160,6 +1181,9 @@ class SchedulerDisaggregationPrefillMixin:
     # the transfer queue; they share one timeout, so transfers that never drain
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
+    # Ended requests whose rows a source-lease backend's posted writes may still
+    # read; the scheduler sets the list, polled with the transfer queue.
+    disagg_prefill_deferred_source_releases: Optional[IndexedReqList] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1201,10 +1225,11 @@ class SchedulerDisaggregationPrefillMixin:
 
     def release_prefill_sender(
         self: Scheduler, req: Req, *, abort_sender: bool
-    ) -> None:
+    ) -> bool:
         """Release a retiring request's KV send and its metadata buffer.
         ``abort_sender`` aborts a live sender and clears its room; a failed one
-        already concluded through ``failure_exception``."""
+        already concluded through ``failure_exception``. Returns whether its
+        rows must be held for ``_hold_prefill_source``."""
         if abort_sender and req.disagg_kv_sender is not None:
             try:
                 req.disagg_kv_sender.abort()
@@ -1216,11 +1241,82 @@ class SchedulerDisaggregationPrefillMixin:
                 req.disagg_kv_sender.clear()
             except Exception:
                 logger.exception("Failed to clear KV sender for %s", req.rid)
+        req.pending_bootstrap = False
+        if _holds_source(req):
+            return True
         if req.disagg_kv_sender is not None:
             # The caller frees the KV next, and a last chunk reads the metadata row.
             self._wait_sends_drained(req.disagg_kv_sender)
         maybe_release_metadata_buffer(req, self.req_to_metadata_buffer_idx_allocator)
-        req.pending_bootstrap = False
+        return False
+
+    def _hold_prefill_source(self: Scheduler, req: Req) -> None:
+        """Hold an ended request's rows in PD_RELEASING, in place of their
+        release, until every rank's posted writes stop reading them; its output
+        is not held."""
+        move([req], self.disagg_prefill_deferred_source_releases)
+
+    def _poll_deferred_source_releases(self: Scheduler) -> None:
+        """Free the held requests whose source is quiescent on every attn TP/CP
+        rank and PP stage; no deadline frees one."""
+        releases = self.disagg_prefill_deferred_source_releases
+        if not releases:
+            return
+        reqs = list(releases)
+        ready = [int(req.disagg_kv_sender.source_quiescent()) for req in reqs]
+        # Every rank holds the same requests in the same order: a hold depends
+        # only on the backend, never on this rank's lease.
+        if torch.distributed.is_initialized():
+            ready = all_reduce_attn_tp_cp(
+                ready, self.attn_cp_cpu_group, self.attn_tp_cpu_group
+            )
+        if get_parallel().pp_size > 1:
+            ready = self._agree_source_releases_pp(reqs, ready)
+        for req, is_ready in zip(reqs, ready):
+            if not is_ready:
+                continue
+            try:
+                self._apply_deferred_frees(req)
+                self.request_retirer.release(req, checkpoint=False)
+                maybe_release_metadata_buffer(
+                    req, self.req_to_metadata_buffer_idx_allocator
+                )
+            except Exception as error:
+                self.request_retirer.abandon(req, error)
+
+    def _agree_source_releases_pp(
+        self: Scheduler, reqs: List[Req], ready: List[int]
+    ) -> List[int]:
+        """Each stage publishes its readiness; PP0 releases what every stage
+        reports ready and forwards that one decision down the pipeline."""
+        parallel = get_parallel()
+        store = self.disagg_prefill_bootstrap_queue.kv_manager.request_status
+        keys = [_source_release_key(req) for req in reqs]
+        for key, is_ready in zip(keys, ready):
+            if store.get(key) != is_ready:
+                store[key] = is_ready
+        decision = None
+        if parallel.pp_rank == 0:
+            # A stage whose report has not reached PP0 yet reads as not ready.
+            decision = [int(all(v == 1 for v in store.collect(key))) for key in keys]
+            # Stage reports reach each attn TP/CP rank of PP0 at its own pace;
+            # the ranks must forward one decision or their collectives diverge.
+            if torch.distributed.is_initialized():
+                decision = all_reduce_attn_tp_cp(
+                    decision, self.attn_cp_cpu_group, self.attn_tp_cpu_group
+                )
+        decision = pp_sync_polls(
+            decision,
+            self.pp_group,
+            parallel.pp_rank,
+            parallel.pp_size,
+            self.pp_source_release_send_window,
+            P2PTag.DISAGG_SOURCE_RELEASE_PP_SYNC,
+        )
+        for key, is_ready in zip(keys, decision):
+            if is_ready:
+                store.pop(key, None)
+        return decision
 
     def _wait_sends_drained(self: Scheduler, sender) -> None:
         """Before freeing failed or aborted rows, wait for this rank's transfer
@@ -1398,6 +1494,8 @@ class SchedulerDisaggregationPrefillMixin:
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
+                # A flush or memory release waits for the held sources to drain.
+                self._poll_deferred_source_releases()
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
@@ -1533,6 +1631,8 @@ class SchedulerDisaggregationPrefillMixin:
                 stop_at_pause=waiting_for_batch_result
             )
             if self.pause_state.paused:
+                # A flush or memory release waits for the held sources to drain.
+                self._poll_deferred_source_releases()
                 self._record_scheduler_state_for_paused_engine()
                 self._yield_gil_if_needed()
                 continue
@@ -1978,6 +2078,7 @@ class SchedulerDisaggregationPrefillMixin:
         """
         # A new pass for the release waits' shared timeout.
         self.disagg_prefill_release_waited = 0.0
+        self._poll_deferred_source_releases()
         if len(self.disagg_prefill_transfer_queue) == 0:
             return []
 
@@ -2140,9 +2241,11 @@ class SchedulerDisaggregationPrefillMixin:
         for req in done_reqs:
             req: Req
 
-            maybe_release_metadata_buffer(
-                req, self.req_to_metadata_buffer_idx_allocator
-            )
+            # A held request frees its metadata row once its source settles.
+            if not (_holds_source(req) and req.owner_list is not None):
+                maybe_release_metadata_buffer(
+                    req, self.req_to_metadata_buffer_idx_allocator
+                )
             self._release_mm_inputs(req)
 
         return done_reqs
@@ -2154,6 +2257,9 @@ class SchedulerDisaggregationPrefillMixin:
         req.disagg_kv_sender.clear()
 
     def _release_failed_transfer_req(self: Scheduler, req: Req) -> None:
+        if _holds_source(req):
+            self._hold_prefill_source(req)
+            return
         # Recording the failure cleared the room. Hold deferred frees until the
         # early-sent last chunk no longer reads those pages, or the wait expires.
         self._wait_sends_drained(req.disagg_kv_sender)
@@ -2213,8 +2319,10 @@ class SchedulerDisaggregationPrefillMixin:
 
         if req.to_finish is not None and not req.finished():
             req.update_finish_state()
-        self.release_prefill_sender(req, abort_sender=True)
-        self.request_retirer.release(req, checkpoint=False)
+        if self.release_prefill_sender(req, abort_sender=True):
+            self._hold_prefill_source(req)
+        else:
+            self.request_retirer.release(req, checkpoint=False)
         return True
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
@@ -2235,8 +2343,10 @@ class SchedulerDisaggregationPrefillMixin:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
         prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
-        self.release_prefill_sender(req, abort_sender=False)
-        self.request_retirer.release(req, checkpoint=False)
+        if self.release_prefill_sender(req, abort_sender=False):
+            self._hold_prefill_source(req)
+        else:
+            self.request_retirer.release(req, checkpoint=False)
         self.output_streamer.stream_output([req], req.return_logprob)
         if self.metrics_reporter.enable_metrics:
             self.metrics_collector.increment_bootstrap_failed_reqs()

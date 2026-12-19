@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 from mori.cpp import TransferStatus
@@ -177,21 +177,32 @@ class MoriTransport(Transport):
         )[0]
 
     def write_all(
-        self, remote: MoriRemoteBuffers, copies: Sequence[Copy]
+        self,
+        remote: MoriRemoteBuffers,
+        copies: Sequence[Copy],
+        *,
+        on_handle: Optional[Callable[[MoriHandle], None]] = None,
     ) -> List[MoriHandle]:
-        """Post the copies in one batch_write, with a transfer uid and a handle
-        per copy."""
-        uids = [self._engine.allocate_transfer_uid() for _ in copies]
-        lists = [self._batch_lists(c.ranges) for c in copies]
-        statuses = self._engine.batch_write(
-            [self._registrations[c.src] for c in copies],
-            [src_offsets for src_offsets, _, _ in lists],
-            [remote.descs[c.dst] for c in copies],
-            [dst_offsets for _, dst_offsets, _ in lists],
-            [lengths for _, _, lengths in lists],
-            uids,
-        )
-        return [MoriHandle(status) for status in statuses]
+        """Post each copy in its own batch_write, with a transfer uid and a
+        handle per copy. ``on_handle`` sees each handle as soon as it is posted,
+        so a later copy that raises cannot drop the TransferStatus of an earlier
+        one still in flight."""
+        handles: List[MoriHandle] = []
+        for copy in copies:
+            src_offsets, dst_offsets, lengths = self._batch_lists(copy.ranges)
+            (status,) = self._engine.batch_write(
+                [self._registrations[copy.src]],
+                [src_offsets],
+                [remote.descs[copy.dst]],
+                [dst_offsets],
+                [lengths],
+                [self._engine.allocate_transfer_uid()],
+            )
+            handle = MoriHandle(status)
+            if on_handle is not None:
+                on_handle(handle)
+            handles.append(handle)
+        return handles
 
     def _batch_lists(self, ranges: np.ndarray) -> List[List[int]]:
         """ranges.T.tolist(), reusing this thread's last conversion when the same
@@ -214,6 +225,10 @@ class MoriTransport(Transport):
                 Status.FAILED, reason=f"KV transfer failed: {status.Message()}"
             )
         return _DONE
+
+    def is_settled(self, handle: MoriHandle) -> bool:
+        """Whether the engine is done with the handle's WRs, succeeded or failed."""
+        return not handle.transfer_status.InProgress()
 
     def wait_all(self, handles: Sequence[MoriHandle], *, timeout_ms: int) -> Result:
         """Block up to timeout_ms for every handle to settle. As with

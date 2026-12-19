@@ -1015,6 +1015,7 @@ class SchedulerPPMixin:
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
+        self.pp_source_release_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
