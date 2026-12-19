@@ -6,7 +6,7 @@ import os
 import threading
 import time
 import uuid
-from queue import Full, Queue
+from queue import Empty, Queue
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -169,20 +169,64 @@ class PeerBuffers(msgspec.Struct, frozen=True):
     keys: BufferKeys
 
 
-class _MoriTransferSubmissionError(RuntimeError):
-    def __init__(self, message: str, statuses: List[MoriHandle]):
-        super().__init__(message)
-        self.statuses = statuses
+# Arbitrary; short next to a transfer, and a poll only walks unsettled handles.
+_DRAIN_POLL_S = 0.0005
+
+# Transports and handles a teardown left with WRs in flight: the NIC may still
+# touch their registered memory, so neither is ever freed or deregistered.
+_LEAKED_ON_TEARDOWN: List[Tuple[MoriTransport, List[MoriHandle]]] = []
+
+
+class _SourceTransferLease(msgspec.Struct):
+    """One sender lifecycle's hold on its source rows. Keyed by lease_id, never
+    by the bootstrap room, which a later request may reuse while this drains."""
+
+    lease_id: int
+    room: int
+    # Chunks queued and not yet settled; a settled chunk has no WR in flight.
+    pending_chunks: int = 0
+    # Chunks queued and settled so far, in queue order.
+    enqueued_chunks: int = 0
+    settled_chunks: int = 0
+    # The scheduler stopped the sender: post nothing more for this lease.
+    stopped: bool = False
+    # A submission raised, so a WR may be in flight with no handle to prove it
+    # done: the source rows stay pinned for good.
+    permanently_unsettled: bool = False
+
+    def is_quiescent(self) -> bool:
+        return self.pending_chunks == 0 and not self.permanently_unsettled
+
+
+class _MoriQueuedChunk(msgspec.Struct):
+    chunk: TransferKVChunk
+    lease: _SourceTransferLease
+
+
+class _MoriDrainItem(msgspec.Struct):
+    """A submitted chunk, holding every handle it posted until each is terminal."""
+
+    queued: _MoriQueuedChunk
+    handles: List[MoriHandle]
+    started: float
+    # Set once the chunk failed and decode was told.
+    failure_reason: Optional[str] = None
+    # The handles not yet seen terminal; None until the first poll.
+    unsettled: Optional[List[MoriHandle]] = None
+
+
+class _SubmissionStopped(Exception):
+    """The lease was stopped mid-submission; the handles posted so far drain."""
 
 
 class _SubmissionLocal(threading.local):
-    """Per-thread sink for statuses issued by a submission still in progress.
-
-    `statuses` is None outside a tracked submission, so a leaf that records
-    into it is a no-op on threads that are not submitting.
-    """
+    """Per-thread sink for the handles of a submission in progress; `statuses`
+    is None outside one."""
 
     statuses: Optional[List[MoriHandle]] = None
+    lease: Optional[_SourceTransferLease] = None
+    # The scheduler thread's MoriKVSender.send in progress.
+    enqueuing_lease: Optional[_SourceTransferLease] = None
 
 
 class MoriKVManager(CommonKVManager):
@@ -224,6 +268,16 @@ class MoriKVManager(CommonKVManager):
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
         self._send_aux_rdma = envs.SGLANG_MORI_SEND_AUX_RDMA.get()
+        # Guards every _SourceTransferLease; never held across a ZMQ or RDMA call.
+        self._source_lock = threading.Lock()
+        self._source_leases: Dict[int, _SourceTransferLease] = {}
+        self._next_lease_id = 0
+        # The lease of each room's newest lifecycle; changed under _abort_ack_lock,
+        # so a superseded lease never touches the room-keyed ACK state.
+        self._active_room_lease: Dict[int, int] = {}
+        # Drain thread only: submitted chunks with a handle not yet terminal.
+        self._drain_pending: List[_MoriDrainItem] = []
+        self._drain_thread: Optional[threading.Thread] = None
         self._register_local_buffers()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._num_shards = max(1, envs.SGLANG_MORI_TRANSFER_SHARDS.get())
@@ -233,10 +287,7 @@ class MoriKVManager(CommonKVManager):
             self._wait_poll_ms = envs.SGLANG_MORI_WAIT_POLL_MS.get()
             self._transfer_timeout_ms = envs.SGLANG_MORI_TRANSFER_TIMEOUT_MS.get()
             self._abort_ack_lock = threading.Lock()
-            if self.enable_deferred_decode_kv_release:
-                self._drain_queue: Queue[
-                    Optional[Tuple[TransferKVChunk, List[MoriHandle]]]
-                ] = Queue(maxsize=self._num_shards)
+            self._drain_queue: Queue[Optional[_MoriDrainItem]] = Queue()
             for shard, queue in enumerate(self._transfer_queues):
                 # Track the thread so teardown() can join it: otherwise every
                 # P->D->P flip that re-enters PREFILL leaks _num_shards threads
@@ -254,17 +305,14 @@ class MoriKVManager(CommonKVManager):
                 )
                 t.start()
                 self._worker_threads.append(t)
-                if self.enable_deferred_decode_kv_release:
-                    t = threading.Thread(
-                        target=self._drain_worker,
-                        daemon=True,
-                        name=(
-                            f"mori-drain-dp{self.system_dp_rank}-"
-                            f"tp{self.attn_tp_rank}-s{shard}"
-                        ),
-                    )
-                    t.start()
-                    self._worker_threads.append(t)
+            # Runs regardless of deferred decode KV release: it alone keeps each
+            # posted handle alive until terminal and settles the source lease.
+            self._drain_thread = threading.Thread(
+                target=self._drain_loop,
+                daemon=True,
+                name=f"mori-drain-dp{self.system_dp_rank}-tp{self.attn_tp_rank}",
+            )
+            self._drain_thread.start()
             self._start_bootstrap_thread()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self._start_decode_thread()
@@ -310,221 +358,295 @@ class MoriKVManager(CommonKVManager):
                 device=-1 if key.kind == BufferKind.AUX else self.kv_args.gpu_id,
             )
 
+    # ===== Source transfer leases =====
+
+    def _reset_room_deferred_ack_locked(self, room: int) -> None:
+        self._deferred_ack_targets.pop(room, None)
+        self._deferred_ack_poisoned_rooms.discard(room)
+        self._pop_staging_outstanding(room)
+
+    def open_source_lease(self, room: int) -> _SourceTransferLease:
+        with self._abort_ack_lock:
+            prev_lease_id = self._active_room_lease.get(room)
+            with self._source_lock:
+                prev_lease = (
+                    self._source_leases.get(prev_lease_id)
+                    if prev_lease_id is not None
+                    else None
+                )
+                prev_dead = prev_lease is None or prev_lease.stopped
+                self._next_lease_id += 1
+                lease = _SourceTransferLease(lease_id=self._next_lease_id, room=room)
+                self._source_leases[lease.lease_id] = lease
+            if prev_dead:
+                # No live lifecycle owns the room, so any ACK state is a dead one's.
+                self._reset_room_deferred_ack_locked(room)
+            self._active_room_lease[room] = lease.lease_id
+        return lease
+
+    def stop_source_lease(self, lease: _SourceTransferLease) -> None:
+        """Post nothing more for the lease; it is dropped once it settles."""
+        with self._source_lock:
+            lease.stopped = True
+        self._maybe_drop_source_lease(lease)
+
+    def is_source_lease_quiescent(self, lease: _SourceTransferLease) -> bool:
+        """Whether no WR of the lease can still read its source rows."""
+        with self._source_lock:
+            return lease.is_quiescent()
+
+    def source_send_done(self, lease: _SourceTransferLease, queued_before: int) -> bool:
+        """Whether the lease's send queued after `queued_before` others no longer
+        reads its rows; a stopped or pinned lease answers for all its sends."""
+        with self._source_lock:
+            if lease.stopped or lease.permanently_unsettled:
+                return lease.is_quiescent()
+            return (
+                lease.enqueued_chunks <= queued_before
+                or lease.settled_chunks > queued_before
+            )
+
+    def _maybe_drop_source_lease(self, lease: _SourceTransferLease) -> None:
+        with self._source_lock:
+            if not (lease.stopped and lease.is_quiescent()):
+                return
+            self._source_leases.pop(lease.lease_id, None)
+        with self._abort_ack_lock:
+            if self._active_room_lease.get(lease.room) == lease.lease_id:
+                del self._active_room_lease[lease.room]
+
+    def has_unquiesced_source_leases(self) -> bool:
+        with self._source_lock:
+            return any(
+                not lease.is_quiescent() for lease in self._source_leases.values()
+            )
+
+    def _lease_is_current(self, lease: _SourceTransferLease) -> bool:
+        return self._active_room_lease.get(lease.room) == lease.lease_id
+
+    def _release_stopped_room_lease(self, room: int) -> None:
+        with self._abort_ack_lock:
+            lease_id = self._active_room_lease.get(room)
+            with self._source_lock:
+                lease = self._source_leases.get(lease_id)
+                if lease is None or not lease.stopped:
+                    return
+            del self._active_room_lease[room]
+            self._reset_room_deferred_ack_locked(room)
+
+    def _lease_stopped(self, lease: _SourceTransferLease) -> bool:
+        return (
+            lease.stopped
+            or not self._lease_is_current(lease)
+            or self._should_skip_transfer(lease.room)
+        )
+
+    def _check_submission_live(self) -> None:
+        local = self._submission_local
+        if local.statuses is not None and self._lease_stopped(local.lease):
+            raise _SubmissionStopped()
+
+    # ===== Transfer worker and drain =====
+
     def _transfer_worker(self, queue: FastQueue) -> None:
         while True:
-            kv_chunk = queue.get()
+            queued = queue.get()
             # teardown() pushes a None sentinel to unblock get() and stop the
             # worker: FastQueue.get() blocks indefinitely, so checking _stopped
             # alone can never wake a parked worker during a role switch.
-            if kv_chunk is None:
+            if queued is None:
                 break
-            self._mark_transfer_started(kv_chunk)
+            self._drain_queue.put(self._submit_queued_chunk(queued))
+
+    def _submit_queued_chunk(self, queued: _MoriQueuedChunk) -> _MoriDrainItem:
+        """Post the chunk's writes unless its lease stopped; the drain loop
+        waits for them."""
+        kv_chunk, lease = queued.chunk, queued.lease
+        self._mark_transfer_started(kv_chunk, lease)
+        item = _MoriDrainItem(queued=queued, handles=[], started=time.perf_counter())
+        try:
+            if self._lease_stopped(lease):
+                return item
+            if kv_chunk.wait_event is not None:
+                kv_chunk.wait_event.synchronize()
+            if self._lease_stopped(lease):
+                return item
+            self._submit_transfer_chunk(kv_chunk, lease, item.handles)
+        except _SubmissionStopped:
+            pass
+        except Exception as exc:
             try:
-                is_quiescent = self._process_transfer_chunk(kv_chunk)
-            except _MoriTransferSubmissionError as exc:
                 logger.exception(
-                    "Mori transfer submission failed for room %s",
-                    kv_chunk.room,
+                    "Mori transfer submission failed for room %s", kv_chunk.room
                 )
-                self._handle_submission_failure(kv_chunk, exc)
-                continue
-            except Exception as exc:
-                failure_reason = f"transfer worker raised: {exc!r}"
-                try:
-                    logger.exception(
-                        "Mori transfer worker failed for room %s",
-                        kv_chunk.room,
-                    )
-                except Exception:
-                    pass
-                try:
-                    self.conclude_failure(
-                        bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-                    )
-                except Exception:
-                    try:
-                        logger.exception(
-                            "Mori transfer worker failover failed for room %s",
-                            kv_chunk.room,
-                        )
-                    except Exception:
-                        pass
-                self._mark_transfer_quiescent(kv_chunk)
-                continue
+            except Exception:
+                pass
+            self._fail_drain_item(item, f"Transfer submission failed: {exc!r}")
+        return item
 
-            if is_quiescent:
-                self._mark_transfer_quiescent(kv_chunk)
-
-    def _handle_submission_failure(
-        self, kv_chunk: TransferKVChunk, exc: _MoriTransferSubmissionError
+    def _submit_transfer_chunk(
+        self,
+        kv_chunk: TransferKVChunk,
+        lease: _SourceTransferLease,
+        handles: List[MoriHandle],
     ) -> None:
-        failure_reason = str(exc)
-        if exc.statuses:
-            self._enqueue_transfer_drain(kv_chunk, exc.statuses, failure_reason)
-            return
-        self._mark_transfer_quiescent(kv_chunk)
-        self.conclude_failure(
-            bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-        )
+        local = self._submission_local
+        local.statuses, local.lease = handles, lease
+        try:
+            self._submit_kv_transfer(
+                kv_chunk.room,
+                kv_chunk.prefill_kv_indices,
+                kv_chunk.index_slice,
+                kv_chunk.is_last_chunk,
+                aux_index=kv_chunk.prefill_aux_index,
+                state_indices=kv_chunk.state_indices,
+                num_kv_tokens=kv_chunk.num_kv_tokens,
+            )
+        except _SubmissionStopped:
+            raise
+        except Exception:
+            with self._source_lock:
+                lease.permanently_unsettled = True
+            self._poison_failed_transfer(lease)
+            raise
+        finally:
+            local.statuses = local.lease = None
 
-    def _mark_transfer_started(self, kv_chunk: TransferKVChunk) -> None:
+    def _fail_drain_item(self, item: _MoriDrainItem, failure_reason: str) -> None:
+        # Decode hears now; the handles still drain before the source settles.
+        if item.failure_reason is not None:
+            return
+        item.failure_reason = failure_reason
+        if self._lease_stopped(item.queued.lease):
+            return
+        try:
+            self.conclude_failure(
+                bootstrap_room=item.queued.chunk.room, failure_reason=failure_reason
+            )
+        except Exception:
+            logger.exception("Mori failover failed for room %s", item.queued.chunk.room)
+
+    def _drain_loop(self) -> None:
+        pending = self._drain_pending
+        # The poll is a sleep, unlike the engine wait the env var once bounded;
+        # a zero or negative setting must not spin.
+        poll_s = (
+            _DRAIN_POLL_S
+            if self._wait_poll_ms <= 0
+            else min(_DRAIN_POLL_S, self._wait_poll_ms / 1000)
+        )
+        while True:
+            try:
+                item = self._drain_queue.get(timeout=poll_s if pending else None)
+            except Empty:
+                pass
+            else:
+                # teardown() pushes a None sentinel, as for the transfer workers.
+                if item is None:
+                    return
+                pending.append(item)
+                # Only `pending` may keep a settled chunk's handles alive.
+                del item
+            try:
+                self._poll_drain_items()
+            except Exception:
+                logger.exception("Mori transfer drain poll failed; retrying")
+
+    def _poll_drain_items(self) -> None:
+        """Settle each chunk whose handles are all terminal, in queue order per
+        lease, so a room's last chunk concludes after its others."""
+        unsettled_leases = set()
+        still_pending = []
+        for item in self._drain_pending:
+            lease_id = item.queued.lease.lease_id
+            if not self._advance_drain_item(item) or lease_id in unsettled_leases:
+                unsettled_leases.add(lease_id)
+                still_pending.append(item)
+                continue
+            self._settle_drain_item(item)
+        self._drain_pending[:] = still_pending
+
+    def _advance_drain_item(self, item: _MoriDrainItem) -> bool:
+        """Whether every handle of the item is terminal; any failed one fails the
+        chunk at once, as does the SLA."""
+        if item.unsettled is None:
+            item.unsettled = list(item.handles)
+        unsettled = []
+        for handle in item.unsettled:
+            if not self.transport.is_settled(handle):
+                unsettled.append(handle)
+                continue
+            result = self.transport.status(handle)
+            if result.status is Status.FAILED:
+                self._poison_failed_transfer(item.queued.lease)
+                self._fail_drain_item(item, result.reason)
+        item.unsettled = unsettled
+        if not unsettled:
+            return True
+        sla_ms = self._transfer_timeout_ms
+        if sla_ms > 0 and (time.perf_counter() - item.started) * 1000 >= sla_ms:
+            self._fail_drain_item(item, f"KV transfer exceeded SLA {sla_ms}ms")
+        return False
+
+    def _settle_drain_item(self, item: _MoriDrainItem) -> None:
+        queued = item.queued
+        kv_chunk, lease = queued.chunk, queued.lease
+        room = kv_chunk.room
+        # Before Success: a scheduler that sees it must find the lease settled.
+        with self._source_lock:
+            lease.pending_chunks -= 1
+            lease.settled_chunks += 1
+        self.note_send_finished(room, kv_chunk.send_record)
+        try:
+            if (
+                item.failure_reason is None
+                and kv_chunk.is_last_chunk
+                and not self._lease_stopped(lease)
+            ):
+                # conclude_transfer downgrades to Failed when a failure was recorded
+                # while this chunk was in flight, and applies the same status locally
+                # and on the wire.
+                self.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
+        except Exception:
+            logger.exception("Mori transfer conclusion failed for room %s", room)
+        self._mark_transfer_quiescent(kv_chunk, lease)
+        self._maybe_drop_source_lease(lease)
+
+    def _mark_transfer_started(
+        self, kv_chunk: TransferKVChunk, lease: _SourceTransferLease
+    ) -> None:
         if not self.enable_deferred_decode_kv_release:
             return
         with self._abort_ack_lock:
-            self._add_staging_outstanding(kv_chunk.room, 1)
+            if self._lease_is_current(lease):
+                self._add_staging_outstanding(kv_chunk.room, 1)
+                kv_chunk.staging_counted = True
 
-    def _mark_transfer_quiescent(self, kv_chunk: TransferKVChunk) -> None:
-        if not self.enable_deferred_decode_kv_release:
+    def _mark_transfer_quiescent(
+        self, kv_chunk: TransferKVChunk, lease: _SourceTransferLease
+    ) -> None:
+        if not kv_chunk.staging_counted:
             return
-
         room = kv_chunk.room
         targets = None
         with self._abort_ack_lock:
+            # A reopened room's count and ACK belong to the newer lifecycle.
+            if not self._lease_is_current(lease):
+                return
             if self._add_staging_outstanding(room, -1) <= 0:
                 self._pop_staging_outstanding(room)
                 if room not in self._deferred_ack_poisoned_rooms:
                     targets = self._deferred_ack_targets.pop(room, None)
         self._send_abort_acks(room, targets)
 
-    def _poison_failed_transfer(self, room: int, statuses: List[MoriHandle]) -> None:
+    def _poison_failed_transfer(self, lease: _SourceTransferLease) -> None:
         # FAILED makes no claim on what the write still puts into the decode's
         # pages, so the room never acks and decode falls back to its timeout.
-        if (
-            self.enable_deferred_decode_kv_release
-            and self.transport.status_all(statuses).status is Status.FAILED
-        ):
-            with self._abort_ack_lock:
-                self.poison_deferred_ack_room(room)
-
-    def _process_transfer_chunk(self, kv_chunk: TransferKVChunk) -> bool:
-        room = kv_chunk.room
-        if self._should_skip_transfer(room):
-            return True
-
-        if kv_chunk.wait_event is not None:
-            kv_chunk.wait_event.synchronize()
-
-        if self._should_skip_transfer(room):
-            return True
-
-        statuses = self._submit_transfer_chunk(kv_chunk)
-
-        if self._should_skip_transfer(room):
-            if not self.enable_deferred_decode_kv_release:
-                return True
-            # Aborted after submit: the writes must still quiesce before the ACK,
-            # but that wait belongs to the drainer, not this shard worker.
-            self._enqueue_transfer_drain(kv_chunk, statuses, None)
-            return False
-
-        failure_reason, is_quiescent = self._wait_for_chunk_completion(
-            kv_chunk, statuses
-        )
-        if not is_quiescent:
-            # The drainer now owns the decrement.
-            return False
-        self._poison_failed_transfer(room, statuses)
-        if self._should_skip_transfer(room):
-            return True
-        if failure_reason is not None:
-            self.conclude_failure(bootstrap_room=room, failure_reason=failure_reason)
-            return True
-
-        if kv_chunk.is_last_chunk:
-            # conclude_transfer downgrades to Failed when a failure was recorded
-            # while this chunk was in flight, and applies the same status locally
-            # and on the wire.
-            self.conclude_transfer(bootstrap_room=room, status=KVPoll.Success)
-        return True
-
-    def _wait_for_chunk_completion(
-        self, kv_chunk: TransferKVChunk, statuses: List[MoriHandle]
-    ) -> Tuple[Optional[str], bool]:
-        try:
-            failure_reason = self._wait_transfer_completion(statuses)
-            is_quiescent = not self.enable_deferred_decode_kv_release or not any(
-                self.transport.status(handle).status is Status.PENDING
-                for handle in statuses
-            )
-        except Exception as exc:
-            if not self.enable_deferred_decode_kv_release:
-                raise
-            failure_reason = f"Transfer completion failed: {exc!r}"
-            is_quiescent = False
-
-        if not is_quiescent:
-            self._enqueue_transfer_drain(kv_chunk, statuses, failure_reason)
-        return failure_reason, is_quiescent
-
-    def _submit_transfer_chunk(self, kv_chunk: TransferKVChunk) -> List[MoriHandle]:
         if not self.enable_deferred_decode_kv_release:
-            return self._submit_kv_transfer(
-                kv_chunk.room,
-                kv_chunk.prefill_kv_indices,
-                kv_chunk.index_slice,
-                kv_chunk.is_last_chunk,
-                aux_index=kv_chunk.prefill_aux_index,
-                state_indices=kv_chunk.state_indices,
-                num_kv_tokens=kv_chunk.num_kv_tokens,
-            )
-
-        self._submission_local.statuses = []
-        try:
-            return self._submit_kv_transfer(
-                kv_chunk.room,
-                kv_chunk.prefill_kv_indices,
-                kv_chunk.index_slice,
-                kv_chunk.is_last_chunk,
-                aux_index=kv_chunk.prefill_aux_index,
-                state_indices=kv_chunk.state_indices,
-                num_kv_tokens=kv_chunk.num_kv_tokens,
-            )
-        except Exception as exc:
-            raise _MoriTransferSubmissionError(
-                f"Transfer submission failed: {exc}",
-                list(self._submission_local.statuses),
-            ) from exc
-        finally:
-            self._submission_local.statuses = None
-
-    def _enqueue_transfer_drain(
-        self,
-        kv_chunk: TransferKVChunk,
-        statuses: List[MoriHandle],
-        failure_reason: Optional[str],
-    ) -> None:
-        # Conclude before the handoff so decode hears now and later chunks skip;
-        # only the ACK waits for the drain.
-        if failure_reason is not None:
-            self.conclude_failure(
-                bootstrap_room=kv_chunk.room, failure_reason=failure_reason
-            )
-        self._drain_queue.put((kv_chunk, statuses))
-
-    def _drain_worker(self) -> None:
-        while True:
-            item = self._drain_queue.get()
-            # teardown() pushes a None sentinel, as for the transfer workers.
-            if item is None:
-                break
-            kv_chunk, statuses = item
-            while True:
-                try:
-                    self._drain_transfer_statuses(kv_chunk, statuses)
-                    break
-                except Exception:
-                    logger.exception(
-                        "Mori transfer drainer failed for room %s; retrying",
-                        kv_chunk.room,
-                    )
-                    time.sleep(max(self._wait_poll_ms, 1) / 1000)
-
-    def _drain_transfer_statuses(
-        self, kv_chunk: TransferKVChunk, statuses: List[MoriHandle]
-    ) -> None:
-        self.transport.wait(statuses)
-        self._poison_failed_transfer(kv_chunk.room, statuses)
-        self._mark_transfer_quiescent(kv_chunk)
+            return
+        with self._abort_ack_lock:
+            if self._lease_is_current(lease):
+                self.poison_deferred_ack_room(lease.room)
 
     def _should_skip_transfer(self, room: int) -> bool:
         # Single read: clear() may pop the room concurrently.
@@ -536,22 +658,6 @@ class MoriKVManager(CommonKVManager):
             )
             return True
         return False
-
-    def _wait_transfer_completion(self, statuses: List[MoriHandle]) -> Optional[str]:
-        if not statuses:
-            return None
-
-        start = time.perf_counter()
-        sla_ms = self._transfer_timeout_ms
-
-        while True:
-            result = self.transport.wait_all(statuses, timeout_ms=self._wait_poll_ms)
-            if result.status is not Status.PENDING:
-                if result.status is Status.DONE:
-                    return None
-                return result.reason
-            if sla_ms > 0 and (time.perf_counter() - start) * 1000 >= sla_ms:
-                return f"KV transfer exceeded SLA {sla_ms}ms"
 
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
@@ -589,17 +695,30 @@ class MoriKVManager(CommonKVManager):
         if bootstrap_room not in self.transfer_infos:
             return
 
+        lease = self._submission_local.enqueuing_lease
+        assert lease is not None, "Mori chunks are queued through MoriKVSender.send"
+        record = self.send_record(bootstrap_room)
+        # Counted before the put: the source must not look quiescent while a
+        # worker may still dequeue and post this chunk.
+        with self._source_lock:
+            lease.pending_chunks += 1
+            lease.enqueued_chunks += 1
+        self.note_send_enqueued(bootstrap_room)
         shard_idx = bootstrap_room % self._num_shards
         self._transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-                num_kv_tokens=num_kv_tokens,
-                wait_event=wait_event,
+            _MoriQueuedChunk(
+                chunk=TransferKVChunk(
+                    room=bootstrap_room,
+                    prefill_kv_indices=kv_indices,
+                    index_slice=index_slice,
+                    is_last_chunk=is_last_chunk,
+                    prefill_aux_index=aux_index,
+                    state_indices=state_indices,
+                    num_kv_tokens=num_kv_tokens,
+                    wait_event=wait_event,
+                    send_record=record,
+                ),
+                lease=lease,
             )
         )
 
@@ -618,6 +737,8 @@ class MoriKVManager(CommonKVManager):
                     current,
                 )
                 return
+            if current is None:
+                self._release_stopped_room_lease(transfer_info.room)
             infos = self.transfer_infos.setdefault(transfer_info.room, {})
             infos[transfer_info.engine_key] = transfer_info
 
@@ -833,22 +954,18 @@ class MoriKVManager(CommonKVManager):
                 queue.put(None)
             except Exception:
                 logger.exception("Failed to signal mori transfer worker on teardown")
-        # Drain workers park in Queue.get() the same way. A full queue means a
-        # drainer is stuck in status.Wait(); its join below times out.
-        if (
-            self.disaggregation_mode == DisaggregationMode.PREFILL
-            and self.enable_deferred_decode_kv_release
-        ):
-            for _ in range(self._num_shards):
-                try:
-                    self._drain_queue.put_nowait(None)
-                except Full:
-                    break
         # Join workers before touching their sockets: ZMQ sockets aren't
         # thread-safe, so don't close server_socket while a worker may poll it.
         for t in self._worker_threads:
             t.join(timeout=3.0)
+        threads_alive = any(t.is_alive() for t in self._worker_threads)
         self._worker_threads = []
+        # Only after the workers: none may hand the drain a chunk once it exits.
+        if self._drain_thread is not None:
+            self._drain_queue.put(None)
+            self._drain_thread.join(timeout=3.0)
+            threads_alive |= self._drain_thread.is_alive()
+            self._drain_thread = None
         # Drop the queues so their buffered tasks/senders are released too.
         self._transfer_queues = []
         try:
@@ -861,13 +978,43 @@ class MoriKVManager(CommonKVManager):
             self._zmq_ctx.destroy(linger=0)
         except Exception:
             logger.exception("Failed to destroy mori zmq context during teardown")
-        # Deregister RDMA memory and drop the IOEngine reference.
-        self.transport.close()
+        live_handles = self._unsettled_drain_handles()
+        if live_handles or threads_alive or self.has_unquiesced_source_leases():
+            # Deregistering under a live WR lets the NIC touch freed memory; the
+            # caller drops this manager, so pin the transport at module level.
+            _LEAKED_ON_TEARDOWN.append((self.transport, live_handles))
+            logger.critical(
+                "MoriKVManager teardown left %d RDMA handles in flight, a worker "
+                "alive or a source lease unsettled; keeping its memory registered.",
+                len(live_handles),
+            )
+        else:
+            # Deregister RDMA memory and drop the IOEngine reference.
+            self.transport.close()
         if isinstance(self.request_status, PPConsensusStore):
             self.request_status.close()
         logger.info(
             "MoriKVManager torn down (was role=%s)", self.disaggregation_mode.value
         )
+
+    def _unsettled_drain_handles(self) -> List[MoriHandle]:
+        """The posted handles not yet terminal, once the drain loop stopped."""
+        if self.disaggregation_mode != DisaggregationMode.PREFILL:
+            return []
+        items = list(self._drain_pending)
+        while True:
+            try:
+                item = self._drain_queue.get_nowait()
+            except Empty:
+                break
+            if item is not None:
+                items.append(item)
+        return [
+            handle
+            for item in items
+            for handle in item.handles
+            if not self.transport.is_settled(handle)
+        ]
 
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
         relayout = super().requires_dcp_relayout(dst_dcp_size, dst_dcp_rank)
@@ -1049,14 +1196,17 @@ class MoriKVManager(CommonKVManager):
         if not len(plan):
             return []
 
-        statuses = [self.transport.write(remote=remote, src=src, dst=dst, ranges=plan)]
-        self._record_submitted_statuses(statuses)
-        return statuses
+        self._check_submission_live()
+        return self.transport.write_all(
+            remote=remote,
+            copies=[Copy(src=src, dst=dst, ranges=plan)],
+            on_handle=self._record_submitted_handle,
+        )
 
-    def _record_submitted_statuses(self, statuses: List[MoriHandle]) -> None:
+    def _record_submitted_handle(self, handle: MoriHandle) -> None:
         active_statuses = self._submission_local.statuses
         if active_statuses is not None:
-            active_statuses.extend(statuses)
+            active_statuses.append(handle)
 
     def _build_contiguous_transfer_plan(
         self, grouped_plan: GroupedIndexPlan, item_len: int
@@ -1321,6 +1471,7 @@ class MoriKVManager(CommonKVManager):
         dst_aux_index: int,
         room: int,
     ) -> List[MoriHandle]:
+        self._check_submission_live()
         if self._send_aux_rdma:
             return self.send_aux_rdma(peer_info, prefill_aux_index, dst_aux_index, room)
         return self.send_aux_tcp(peer_info, prefill_aux_index, dst_aux_index, room)
@@ -1361,9 +1512,10 @@ class MoriKVManager(CommonKVManager):
                     ),
                 )
             )
-        statuses = self.transport.write_all(remote=peer.remote, copies=copies)
-        self._record_submitted_statuses(statuses)
-        return statuses
+        self._check_submission_live()
+        return self.transport.write_all(
+            remote=peer.remote, copies=copies, on_handle=self._record_submitted_handle
+        )
 
     def send_aux_tcp(
         self,
@@ -1829,6 +1981,9 @@ class MoriKVManager(CommonKVManager):
 
         targets: List[TransferTarget] = []
         with self.transfer_lock:
+            # A superseded or stopped lease must exit before touching or failing on
+            # a newer lifecycle's room state.
+            self._check_submission_live()
             current = self.request_status.get(bootstrap_room)
             if current is None or current == KVPoll.Failed:
                 return []
@@ -1990,7 +2145,38 @@ class MoriKVManager(CommonKVManager):
 
 
 class MoriKVSender(CommonKVSender):
+    def __init__(
+        self, mgr: MoriKVManager, bootstrap_addr: str, bootstrap_room: int, **kwargs
+    ):
+        # Before the base reopens the room: an earlier lifecycle still draining
+        # it must already be superseded when its staging count is reset.
+        self.source_lease = mgr.open_source_lease(bootstrap_room)
+        super().__init__(mgr, bootstrap_addr, bootstrap_room, **kwargs)
+
+    def send(self, *args, **kwargs) -> None:
+        local = self.kv_mgr._submission_local
+        local.enqueuing_lease = self.source_lease
+        try:
+            super().send(*args, **kwargs)
+        finally:
+            local.enqueuing_lease = None
+
+    def source_quiescent(self) -> bool:
+        return self.kv_mgr.is_source_lease_quiescent(self.source_lease)
+
+    def source_send_count(self) -> int:
+        with self.kv_mgr._source_lock:
+            return self.source_lease.enqueued_chunks
+
+    def source_send_done(self, queued_before: int) -> bool:
+        return self.kv_mgr.source_send_done(self.source_lease, queued_before)
+
+    def abort(self) -> None:
+        self.kv_mgr.stop_source_lease(self.source_lease)
+        super().abort()
+
     def clear(self) -> None:
+        self.kv_mgr.stop_source_lease(self.source_lease)
         if self.kv_mgr.enable_deferred_decode_kv_release:
             with self.kv_mgr._abort_ack_lock:
                 super().clear()
