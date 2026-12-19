@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import msgspec
 
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import EPLB_BALANCEDNESS_WINDOW_SIZES
@@ -776,6 +777,17 @@ class SchedulerMetricsReporter:
             msg += (
                 f"#inflight-req: {len(self.scheduler.disagg_prefill_transfer_queue)}, "
             )
+            num_releasing = len(self.scheduler.disagg_prefill_deferred_source_releases)
+            if num_releasing:
+                msg += f"#releasing-req: {num_releasing}, "
+            kv_manager = self.scheduler.disagg_prefill_bootstrap_queue.kv_manager
+            num_quarantined = (
+                kv_manager.quarantined_source_lease_count()
+                if isinstance(kv_manager, CommonKVManager)
+                else 0
+            )
+            if num_quarantined:
+                msg += f"#quarantined-source: {num_quarantined}, "
             num_optimistic = sum(1 for r in batch.reqs if r.pending_bootstrap)
             msg += f"#optimistic-req: {num_optimistic}, "
 

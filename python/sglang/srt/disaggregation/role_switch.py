@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.disaggregation.common.conn import CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -86,6 +86,16 @@ def handle_pd_role_switch(
         return _fail(
             "a retract pause holds requests; resume generation and drain them "
             "before switching",
+            safe_to_restore=True,
+        )
+    # Behind is_fully_idle: the KV manager's teardown deregisters memory a
+    # posted write may still read.
+    if scheduler.request_lists().get(
+        ListKind.PD_RELEASING
+    ) or _has_unquiesced_source_leases(scheduler):
+        return _fail(
+            "posted KV writes may still read prefill rows; wait for them to "
+            "settle before switching",
             safe_to_restore=True,
         )
 
@@ -249,10 +259,21 @@ def _current_kv_manager(scheduler: Scheduler):
     return getattr(q, "kv_manager", None) if q is not None else None
 
 
+def _has_unquiesced_source_leases(scheduler: Scheduler) -> bool:
+    queue = scheduler.disagg_prefill_bootstrap_queue
+    return (
+        queue is not None
+        and isinstance(queue.kv_manager, CommonKVManager)
+        and queue.kv_manager.has_unquiesced_source_leases()
+    )
+
+
 def teardown_disaggregation(scheduler: Scheduler) -> None:
     """Release the current role's disaggregation structures (queues, metadata
     buffers, KV transfer manager) so the other role can be rebuilt."""
     assert_empty(scheduler.request_lists(), PD_KINDS)
+    if _has_unquiesced_source_leases(scheduler):
+        raise RuntimeError("Cannot tear down KV manager with unquiesced source leases")
     mode = scheduler.disaggregation_mode
     if mode == DisaggregationMode.PREFILL:
         q = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)

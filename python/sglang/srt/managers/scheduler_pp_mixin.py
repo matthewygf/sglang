@@ -635,7 +635,10 @@ class SchedulerPPMixin:
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
                 self._sched_idled = True
-                if len(self.disagg_prefill_transfer_queue) == 0:
+                if (
+                    len(self.disagg_prefill_transfer_queue) == 0
+                    and not self.disagg_prefill_deferred_source_releases
+                ):
                     self.on_idle()
 
     @DynamicGradMode()
@@ -1015,6 +1018,7 @@ class SchedulerPPMixin:
         # Like the bootstrap poll forwards, the transfer-queue release decision
         # forwards stay un-waited for the PP loop's depth.
         self.pp_transfer_poll_send_window = PPSyncSendWindow(self.pp_loop_size)
+        self.pp_source_release_send_window = PPSyncSendWindow(self.pp_loop_size)
         self._pp_init_stage_capacity()
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:

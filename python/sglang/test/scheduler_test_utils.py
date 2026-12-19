@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Iterable
 from unittest.mock import MagicMock
 
+from sglang.srt.disaggregation.prefill import _make_deferred_source_releases
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -122,6 +123,7 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
     scheduler.disagg_prefill_bootstrap_queue = None
     scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+    scheduler.disagg_prefill_deferred_source_releases = _make_deferred_source_releases()
     scheduler.dllm_config = None
     scheduler.disagg_decode_prealloc_queue = None
     scheduler.disagg_decode_transfer_queue = None

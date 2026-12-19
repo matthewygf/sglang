@@ -32,6 +32,7 @@ from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease, signals_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mori_stub import (
     FakeNativeEngine,
+    UnownedMoriEngine,
     drain_mori_failures,
     mori_prefill_manager,
     mori_stub,
@@ -194,6 +195,33 @@ class TestMoriSendCompletion(CustomTestCase):
         native.settle_all()
         drain_mori_failures(mgr)
         self.assertTrue(sender.source_send_done(queued_before))
+
+    def test_a_page_move_waits_for_a_mori_send_its_room_no_longer_tracks(self):
+        """A page move judges a MoRI send by its sender's record: not done once
+        its room failed, was cleared or reopened while the write still reads,
+        done once it settles, and never when a write may lack a status."""
+        for name, engine, quarantined in (
+            ("posted", FakeNativeEngine(), False),
+            ("hidden status", UnownedMoriEngine(), True),
+        ):
+            with self.subTest(name):
+                mgr = mori_prefill_manager(engine)
+                sender = open_mori_sender(mgr, 7)
+                peer = prefill._send_peer(sender)
+                if isinstance(engine, FakeNativeEngine):
+                    engine.on_batch_write = lambda _, sender=sender: sender.abort()
+                sender.send(np.array([1, 2, 3, 4], dtype=np.int32))
+                run_mori_transfer_worker(mgr)
+
+                self.assertEqual(mgr.request_status[7], KVPoll.Failed)
+                self.assertFalse(prefill._send_done(peer))
+                sender.clear()
+                open_mori_sender(mgr, 7)
+                self.assertFalse(prefill._send_done(peer))
+                if isinstance(engine, FakeNativeEngine):
+                    engine.settle_all()
+                drain_mori_failures(mgr)
+                self.assertEqual(prefill._send_done(peer), not quarantined)
 
 
 class TestNetworkTransferWaiter(CustomTestCase):

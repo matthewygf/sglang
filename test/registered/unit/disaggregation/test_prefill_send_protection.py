@@ -15,6 +15,13 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -31,7 +38,22 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    UnownedMoriEngine,
+    drain_mori_failures,
+    mori_prefill_manager,
+    mori_stub,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
+from sglang.test.scheduler_test_utils import (
+    FakeReq,
+    empty_request_lists,
+    leaving_retirer,
+    release_only_retirer,
+)
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -403,6 +425,197 @@ class TestPrefillSendProtection(CustomTestCase):
                     manager.update_status.assert_called_once_with(7, KVPoll.Failed)
                 else:
                     manager.update_status.assert_not_called()
+
+
+def _allocated_req(allocator_slots=16):
+    """A prefill request whose rows hold KV slots of a real allocator."""
+    pool = ReqToTokenPool(
+        size=4, row_width=128, device="cpu", enable_memory_saver=False
+    )
+    kv = SWAKVPool(
+        size=256,
+        size_swa=128,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=8,
+        swa_attention_layer_ids=[0],
+        full_attention_layer_ids=[1],
+        device="cpu",
+    )
+    allocator = _RecordingAllocator(
+        size=256,
+        size_swa=128,
+        page_size=1,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=kv,
+        need_sort=False,
+        req_to_token_pool=pool,
+    )
+    cache = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=pool,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            sliding_window_size=4,
+            tree_core_backend="python",
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=4),
+        )
+    )
+    req = Req(
+        "held",
+        None,
+        array("q", range(1, allocator_slots + 1)),
+        SamplingParams(max_new_tokens=1),
+        bootstrap_host="10.0.0.1",
+    )
+    pool.alloc([req])
+    req.init_next_round_input(tree_cache=cache)
+    slots = allocator.alloc(allocator_slots)
+    pool.write((req.kv.req_pool_idx, slice(0, allocator_slots)), slots)
+    req.kv.set_row_len(allocator_slots)
+    req.extend_end = allocator_slots
+    req.lock = cache.lock(req.last_node)
+    return allocator, cache, req, set(slots.tolist())
+
+
+def _prefill_scheduler(*, kv_manager, tree_cache=None, retirer=None):
+    scheduler = Scheduler.__new__(Scheduler)
+    empty_request_lists(scheduler)
+    scheduler.tree_cache = tree_cache
+    scheduler.request_retirer = retirer or release_only_retirer(tree_cache)
+    scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+    scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
+    scheduler.scheduler_stage_metrics = None
+    scheduler.feed_watchdog = Mock()
+    scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+        kv_manager=kv_manager, queue=[], room_waiters=[]
+    )
+    return scheduler
+
+
+def _sender_with_write_in_flight(native, room=7):
+    """A MoRI sender aborted while its one write is posted: the room failed and
+    the write drains."""
+    mgr = mori_prefill_manager(native)
+    sender = open_mori_sender(mgr, room)
+    native.on_batch_write = lambda _: sender.abort()
+    sender.send(np.arange(4, dtype=np.int32))
+    run_mori_transfer_worker(mgr)
+    native.on_batch_write = None
+    return mgr, sender
+
+
+class TestHeldSourceRows(CustomTestCase):
+    """Rows a posted MoRI write may still read stay allocated in PD_RELEASING,
+    and the scheduler counts them as busy until they are freed."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology(disaggregation_mode="prefill"))
+        world_size = patch.object(torch.distributed, "get_world_size", return_value=1)
+        world_size.start()
+        self.addCleanup(world_size.stop)
+        # No drain deadline frees rows a posted write still reads.
+        enter_scope(
+            self, envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0)
+        )
+
+    def test_failed_transfer_rows_stay_allocated_until_the_write_settles(self):
+        native = FakeNativeEngine()
+        mgr, sender = _sender_with_write_in_flight(native)
+        with get_context().override_server_args(
+            page_size=1, disable_overlap_schedule=True
+        ):
+            allocator, cache, req, slots = _allocated_req()
+            req.disagg_kv_sender = sender
+            req.metadata_buffer_index = 3
+            req.finish_outside_step(FINISH_ABORT("transfer failed"))
+            scheduler = _prefill_scheduler(kv_manager=mgr, tree_cache=cache)
+            scheduler._release_failed_transfer_req(req)
+            scheduler.process_disagg_prefill_transfer_queue()
+
+            self.assertFalse(allocator.freed & slots)
+            self.assertTrue(req.kv.holds_kv)
+            # The transfer queue is empty, but these rows still free on their own.
+            self.assertFalse(scheduler.disagg_prefill_transfer_queue)
+            self.assertTrue(scheduler._kv_awaiting_transfer())
+            native.settle_all()
+            drain_mori_failures(mgr)
+            scheduler.process_disagg_prefill_transfer_queue()
+
+        self.assertLessEqual(slots, allocator.freed)
+        self.assertFalse(scheduler._kv_awaiting_transfer())
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(3)
+
+    def test_a_quarantined_lease_keeps_the_scheduler_busy(self):
+        """A source pinned for good outlives its request: the scheduler never
+        reports idle, so no flush or role switch tears its memory down."""
+        for name, engine, idle in (
+            ("no lease", None, True),
+            ("quarantined", UnownedMoriEngine(), False),
+        ):
+            with self.subTest(name):
+                mgr = mori_prefill_manager(engine or FakeNativeEngine())
+                if engine is not None:
+                    open_mori_sender(mgr, 7).send(np.arange(4, dtype=np.int32))
+                    run_mori_transfer_worker(mgr)
+                scheduler = _prefill_scheduler(kv_manager=mgr)
+                scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+                object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+                scheduler.pause_state = PauseState()
+                scheduler.last_batch = None
+                scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
+                scheduler.inflight_steps = InflightSteps()
+                scheduler.enable_hierarchical_cache = False
+                scheduler.enable_lmcache = False
+                scheduler.enable_unified_cache_external_linker = False
+                with get_context().override_server_args(
+                    disaggregation_mode="prefill", disable_overlap_schedule=True
+                ):
+                    self.assertEqual(scheduler.is_fully_idle(), idle)
+
+    def test_a_paused_loop_frees_a_held_request_once_its_write_settles(self):
+        """A flush or memory release waits for idle while paused, so the paused
+        loop must still free held requests whose writes settled."""
+        native = FakeNativeEngine()
+        mgr, sender = _sender_with_write_in_flight(native)
+        retirer = leaving_retirer()
+        scheduler = _prefill_scheduler(kv_manager=mgr, retirer=retirer)
+        req = FakeReq(
+            rid="held",
+            bootstrap_room=7,
+            inflight_steps=0,
+            metadata_buffer_index=-1,
+            disagg_kv_sender=sender,
+        )
+        scheduler._release_failed_transfer_req(req)
+        retirer.release.assert_not_called()
+        native.settle_all()
+        drain_mori_failures(mgr)
+
+        scheduler.gracefully_exit = False
+        scheduler.pause_state = PauseState()
+        scheduler.pause_state.pause()
+        scheduler.increment_scheduler_iterations = Mock()
+        scheduler._record_scheduler_state_for_paused_engine = Mock()
+        scheduler.ingest_requests = Mock(
+            side_effect=lambda: setattr(scheduler, "gracefully_exit", True)
+        )
+        scheduler.event_loop_normal_disagg_prefill()
+
+        retirer.release.assert_called_once_with(req, checkpoint=False)
 
 
 if __name__ == "__main__":

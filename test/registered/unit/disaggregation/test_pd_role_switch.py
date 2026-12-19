@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
 from sglang.srt.disaggregation import role_switch  # noqa: E402
+from sglang.srt.disaggregation.common.conn import CommonKVManager  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
@@ -55,6 +56,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.server_args = sa
         s.is_fully_idle = MagicMock(return_value=idle)
         s.request_lists = MagicMock(return_value={})
+        s.disagg_prefill_bootstrap_queue = None
         teardown_patcher = patch.object(role_switch, "teardown_disaggregation")
         s.teardown_disaggregation = teardown_patcher.start()
         self.addCleanup(teardown_patcher.stop)
@@ -88,6 +90,32 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
         s.teardown_disaggregation.assert_not_called()
+
+    def test_rejected_while_a_posted_write_may_read_prefill_rows(self):
+        """The KV manager's teardown deregisters memory a posted write may still
+        read: a request held in PD_RELEASING, or a source lease that outlived
+        its request, keeps the switch refused even when idle reports true."""
+        releasing = IndexedReqList(ListKind.PD_RELEASING, req_of=lambda x: x[0])
+        move([(MagicMock(owner_list=None), "source:1:r:7")], releasing)
+        for name, lists, unquiesced in (
+            ("held request", {ListKind.PD_RELEASING: releasing}, False),
+            ("outlived lease", {}, True),
+        ):
+            with self.subTest(name):
+                s = self._scheduler(DisaggregationMode.PREFILL)
+                s.request_lists.return_value = lists
+                kv_manager = MagicMock(spec=CommonKVManager)
+                kv_manager.has_unquiesced_source_leases.return_value = unquiesced
+                s.disagg_prefill_bootstrap_queue = SimpleNamespace(
+                    kv_manager=kv_manager
+                )
+                out = Scheduler.handle_pd_role_switch(
+                    s, PdRoleSwitchReqInput(new_role="decode")
+                )
+                self.assertFalse(out.success)
+                self.assertTrue(out.safe_to_restore)
+                self.assertIn("posted KV writes", out.message)
+                s.teardown_disaggregation.assert_not_called()
 
     def test_rejected_when_decode_graph_headroom_is_missing(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
