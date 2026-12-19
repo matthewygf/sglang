@@ -122,6 +122,9 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
     scheduler.disagg_prefill_bootstrap_queue = None
     scheduler.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
+    scheduler.disagg_prefill_deferred_source_releases = IndexedReqList(
+        ListKind.PD_RELEASING
+    )
     scheduler.dllm_config = None
     scheduler.disagg_decode_prealloc_queue = None
     scheduler.disagg_decode_transfer_queue = None

@@ -8,7 +8,7 @@ import time
 import weakref
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 import torch
@@ -16,9 +16,26 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.disaggregation.prefill import _send_done, _send_peer
+from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mori_stub import mori_stub
+from sglang.test.scheduler_test_utils import (
+    FakeReq,
+    empty_request_lists,
+    leaving_retirer,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -301,6 +318,7 @@ class TestMoriSourceQuiescence(_MoriTestCase):
         engine = _Engine(raise_on_post=2)
         mgr = self._manager(engine, deferred=False, aux_copies=2)
         sender = self._sender(mgr, 7)
+        peer = _send_peer(sender)
         # A captured log record's traceback would keep the failed frames' handles.
         with patch.object(self.mori_conn.logger, "exception"):
             self._send(sender)
@@ -311,10 +329,10 @@ class TestMoriSourceQuiescence(_MoriTestCase):
         )
         gc.collect()
         self.assertEqual([ref() is not None for ref in engine.posted], [True, True])
-        self.assertFalse(sender.source_send_done(0))
+        self.assertFalse(_send_done(peer))
         engine.settle_all()
         self._wait_for(lambda: not mgr._drain_pending, "the posted copies to drain")
-        self.assertFalse(sender.source_send_done(0))
+        self.assertFalse(_send_done(peer))
         self.assertFalse(sender.source_quiescent())
         self.assertTrue(mgr.has_unquiesced_source_leases())
 
@@ -324,18 +342,19 @@ class TestMoriSourceQuiescence(_MoriTestCase):
         engine = _Engine()
         mgr = self._manager(engine)
         sender = self._sender(mgr, 7)
+        peer = _send_peer(sender)
         self._abort_on_post(engine, sender)
         self._send(sender)
         self._finish_worker(mgr)
 
-        self.assertFalse(sender.source_send_done(0))
+        self.assertFalse(_send_done(peer))
         sender.clear()
         self._sender(mgr, 7)
         self.assertEqual(mgr.request_status[7], KVPoll.WaitingForInput)
         self.assertEqual(mgr.send_counts(7), (0, 0))
-        self.assertFalse(sender.source_send_done(0))
+        self.assertFalse(_send_done(peer))
         engine.settle_all()
-        self._wait_for(lambda: sender.source_send_done(0), "the failed send to settle")
+        self._wait_for(lambda: _send_done(peer), "the failed send to settle")
 
     def test_reused_room_keeps_its_count_ack_and_poison_from_an_old_drain(self):
         """A send of an earlier lifecycle of a reopened room settling or failing
@@ -474,6 +493,185 @@ class TestMoriSourceQuiescence(_MoriTestCase):
         posted = engine.posted[0]
         del mgr, sender
         self.assertFalse(self._collected(posted))
+
+
+class _Store(dict):
+    """PP0's PPConsensusStore, reporting what `calls.collect` returns."""
+
+    def __init__(self, calls):
+        super().__init__()
+        self.collect = calls.collect
+
+
+class TestPPSourceReleaseAgreesAcrossAttnTP(_MoriTestCase):
+    def test_pp0_forwards_the_decision_its_attn_ranks_agree_on(self):
+        """PP stage reports reach each attn TP rank of PP0 at its own pace, so
+        PP0 must agree on a decision across them before forwarding it down the
+        pipeline, or two TP ranks free different requests."""
+        from sglang.srt.disaggregation import prefill as prefill_module
+
+        calls = Mock()
+        # This rank already saw both stages ready; a TP peer has not.
+        calls.collect.return_value = [1, 1]
+        calls.all_reduce.return_value = [0]
+        calls.pp_sync.side_effect = lambda decision, *args: decision
+        scheduler = object.__new__(Scheduler)
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=SimpleNamespace(request_status=_Store(calls))
+        )
+        scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = None
+        scheduler.pp_group = scheduler.pp_source_release_send_window = None
+        req = SimpleNamespace(rid="r")
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(prefill_module, "all_reduce_attn_tp_cp", calls.all_reduce),
+            patch.object(prefill_module, "pp_sync_polls", calls.pp_sync),
+        ):
+            decision = scheduler._agree_source_releases_pp([req], [1])
+
+        self.assertEqual(decision, [0])
+        self.assertEqual(
+            [name for name, *_ in calls.mock_calls],
+            ["collect", "all_reduce", "pp_sync"],
+        )
+        self.assertEqual(calls.all_reduce.call_args.args[0], [1])
+        self.assertEqual(calls.pp_sync.call_args.args[0], [0])
+
+
+class _SchedulerTestCase(_MoriTestCase):
+    def _scheduler(self, mgr):
+        mode = patch.object(
+            Scheduler,
+            "disaggregation_mode",
+            new_callable=PropertyMock,
+            return_value=DisaggregationMode.PREFILL,
+        )
+        mode.start()
+        self.addCleanup(mode.stop)
+        scheduler = object.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        scheduler.collect_inflight_reqs = lambda: set()
+        scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            queue=IndexedReqList(ListKind.PD_BOOTSTRAP),
+            room_waiters=IndexedReqList(ListKind.PD_ROOM_WAITERS),
+            kv_manager=mgr,
+        )
+        scheduler.disagg_prefill_deferred_source_releases = IndexedReqList(
+            ListKind.PD_RELEASING
+        )
+        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+        scheduler.pause_state = SimpleNamespace(paused=False)
+        scheduler.last_batch = None
+        scheduler.running_batch = SimpleNamespace(is_empty=lambda: True, reqs=[])
+        scheduler.inflight_steps = []
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.tree_cache = Mock()
+        scheduler.request_retirer = leaving_retirer()
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        scheduler.scheduler_stage_metrics = None
+        scheduler.disagg_prefill_release_waited = 0.0
+        scheduler.feed_watchdog = Mock()
+        scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        scheduler._pending_chunked_abort_req = None
+        scheduler._pending_chunked_abort_reason = None
+        return scheduler
+
+    def _req(self, rid, sender, index):
+        return FakeReq(
+            rid=rid,
+            disagg_kv_sender=sender,
+            metadata_buffer_index=index,
+            pending_bootstrap=False,
+            finished_reason=None,
+            to_finish=None,
+            discard_output_reason=None,
+            pp_linker_verdict_pending=False,
+            return_logprob=False,
+            time_stats=SimpleNamespace(trace_ctx=Mock()),
+            clear_requested_finish=Mock(),
+            finish_outside_step=Mock(),
+        )
+
+
+class TestAbortDefersSourceWithoutStalling(_SchedulerTestCase):
+    def test_waiting_and_chunked_abort_answer_now_and_free_once_quiescent(self):
+        """A queued or chunked abort answers the client and leaves its queue at
+        once; no drain deadline frees its rows or metadata row while a write
+        still reads them, the transfer-queue poll does once it settles."""
+        engine = _Engine()
+        # One shard per room: each send has its own transfer worker.
+        mgr = self._manager(engine, num_shards=2)
+        scheduler = self._scheduler(mgr)
+        waiting = self._req("waiting", self._sender(mgr, 7), 5)
+        chunked = self._req("chunked", self._sender(mgr, 8), 6)
+        self._send(waiting.disagg_kv_sender)
+        self._send(chunked.disagg_kv_sender)
+        self._wait_for(lambda: len(engine.posted) == 2, "both posts")
+        move([waiting], scheduler.waiting_queue)
+        move([chunked], scheduler.chunked_reqs)
+        retirer = scheduler.request_retirer
+        free = scheduler.req_to_metadata_buffer_idx_allocator.free
+
+        with envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0.0):
+            scheduler._abort_waiting(AbortReq(rid="waiting"))
+            scheduler._pending_chunked_abort_req = chunked
+            scheduler.process_pending_chunked_abort()
+            self.assertEqual(retirer.abort.call_count, 2)
+            free.assert_not_called()
+            retirer.release.assert_not_called()
+            scheduler.process_disagg_prefill_transfer_queue()
+            free.assert_not_called()
+
+            engine.settle_all()
+            self._wait_for(
+                lambda: not mgr.has_unquiesced_source_leases(), "both sends to settle"
+            )
+            scheduler.process_disagg_prefill_transfer_queue()
+        self.assertEqual(list(scheduler.disagg_prefill_deferred_source_releases), [])
+        self.assertEqual(
+            [call.args[0] for call in retirer.release.call_args_list],
+            [waiting, chunked],
+        )
+        self.assertEqual([call.args for call in free.call_args_list], [(5,), (6,)])
+
+
+class TestHeldSourceBlocksIdle(_SchedulerTestCase):
+    def test_held_source_blocks_idle_and_drains_while_paused(self):
+        """Rows held for a write keep the scheduler from idling, so no cache
+        flush, memory release or role switch runs under it; a paused engine
+        still frees them once the write settles, or its flush would never run."""
+        engine = _Engine()
+        mgr = self._manager(engine)
+        scheduler = self._scheduler(mgr)
+        req = self._req("waiting", self._sender(mgr, 7), 5)
+        self._send(req.disagg_kv_sender)
+        self._wait_for(lambda: len(engine.posted) == 1, "the post")
+        move([req], scheduler.waiting_queue)
+        with envs.SGLANG_DISAGGREGATION_PREFILL_RELEASE_DRAIN_TIMEOUT.override(0.0):
+            scheduler._abort_waiting(AbortReq(rid="waiting"))
+
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            self.assertFalse(scheduler.is_fully_idle())
+            self.assertFalse(scheduler.flush_cache())
+            scheduler.tree_cache.reset.assert_not_called()
+
+            scheduler.pause_state.paused = True
+            engine.settle_all()
+            self._wait_for(lambda: req.disagg_kv_sender.source_quiescent(), "settle")
+            scheduler.gracefully_exit = False
+            scheduler.increment_scheduler_iterations = Mock()
+            scheduler.ingest_requests = Mock()
+            scheduler._record_scheduler_state_for_paused_engine = Mock(
+                side_effect=lambda: setattr(scheduler, "gracefully_exit", True)
+            )
+            scheduler.event_loop_normal_disagg_prefill()
+            held = scheduler.disagg_prefill_deferred_source_releases
+            self.assertEqual(list(held), [])
+            self.assertTrue(scheduler.is_fully_idle())
 
 
 if __name__ == "__main__":
