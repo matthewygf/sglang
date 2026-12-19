@@ -1,3 +1,5 @@
+import gc
+import os
 import struct
 import threading
 import unittest
@@ -9,9 +11,17 @@ import numpy as np
 from sglang.srt.disaggregation.common.utils import pack_int_lists
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori import conn as mori_conn
-from sglang.srt.disaggregation.mori.buffers import BufferKeys
+from sglang.srt.disaggregation.mori import transport as mori_transport
+from sglang.srt.disaggregation.mori.buffers import BufferKeys, copy_ranges
+from sglang.srt.disaggregation.mori.transport import (
+    MoriRemoteBuffers,
+    MoriTransport,
+    _MoriNativeWriteError,
+)
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.mori_stub import FakeNativeEngine
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=5, suite="base-a-test-1-gpu-small-amd")
@@ -59,6 +69,7 @@ class TestMoriDCP(unittest.TestCase):
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.request_status = {7: mori_conn.KVPoll.WaitingForInput}
         manager.transfer_lock = threading.Lock()
+        manager._submission_local = mori_conn._SubmissionLocal()
         dst_indices = np.array([100, 200, 300], dtype=np.int32)
         manager.transfer_infos = {
             7: {
@@ -180,6 +191,89 @@ class TestMoriLocalRegistration(CustomTestCase):
         register = self._register(state_len=0)
         self.assertEqual(register.call_count, 3)
         self.assertEqual(register.call_args.kwargs["length"], 0)
+
+
+class TestMoriCallerOwnedBatchWrite(CustomTestCase):
+    """write_all posts statuses the caller already holds, so an engine raise
+    cannot lose the status of a copy it already posted."""
+
+    def _write_two_copies(self, transport, on_handles=None):
+        keys = BufferKeys.for_buffers([0, 0], [], [])
+        for key in keys.kv:
+            transport._registrations[key] = object()
+        remote = MoriRemoteBuffers({key: object() for key in keys.kv})
+        copies = [
+            Copy(src=key, dst=key, ranges=copy_ranges([(0, 0, 8)])) for key in keys.kv
+        ]
+        return transport.write_all(remote=remote, copies=copies, on_handles=on_handles)
+
+    def test_a_raising_post_leaves_every_status_it_took_to_the_caller(self):
+        # Copy 1 raises before or after BatchWrite accepted it; only RDMA proves
+        # a copy left INIT unposted.
+        for accepted, rdma_only in ((False, True), (True, True), (True, False)):
+            with self.subTest(accepted=accepted, rdma_only=rdma_only):
+                native = FakeNativeEngine(raise_at=1, accepted=accepted)
+                transport = MoriTransport(engine=native, rdma_only=rdma_only)
+                held, seen = [], []
+
+                def on_handles(batch):
+                    held.extend(batch)
+                    seen.append(
+                        ([h.transfer_status.Init() for h in batch], len(native.posted))
+                    )
+
+                with self.assertRaises(_MoriNativeWriteError) as raised:
+                    self._write_two_copies(transport, on_handles)
+
+                # The caller held both statuses before the engine saw any.
+                self.assertEqual(seen, [([True, True], 0)])
+                self.assertEqual(raised.exception.proven_no_untracked, rdma_only)
+                del raised
+                gc.collect()
+                posted, current = held
+                self.assertTrue(transport.is_in_progress(posted))
+                self.assertEqual(transport.is_in_progress(current), accepted)
+                self.assertEqual(transport.is_unposted(current), not accepted)
+                if not accepted:
+                    self.assertIs(transport.status(current).status, Status.FAILED)
+                # The engine holds them weakly: the caller's handles pin them.
+                self.assertEqual(
+                    [ref() for ref in native.posted], [h.transfer_status for h in held]
+                )
+                held.clear()
+                del posted, current
+                gc.collect()
+                self.assertEqual([ref() for ref in native.posted], [None, None])
+
+    def test_rdma_only_follows_mori_auto_xgmi(self):
+        native = FakeNativeEngine()
+        native.create_backend = Mock()
+        for value, rdma_only in ((None, True), ("1", True), ("0", False)):
+            env = {} if value is None else {"MORI_DISABLE_AUTO_XGMI": value}
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, env),
+                patch.object(mori_transport, "IOEngine", lambda key, config: native),
+            ):
+                if value is None:
+                    os.environ.pop("MORI_DISABLE_AUTO_XGMI", None)
+                transport = MoriTransport.create(
+                    engine_key="prefill",
+                    host="127.0.0.1",
+                    ib_device="",
+                    init_timeout_s=5,
+                )
+                self.assertEqual(transport.rdma_only, rdma_only)
+
+    def test_a_closed_transport_fails_before_posting(self):
+        native = FakeNativeEngine()
+        transport = MoriTransport(engine=native)
+        transport.close()
+
+        self.assertIsNone(transport._cpp_engine)
+        with self.assertRaisesRegex(RuntimeError, "Caller-owned"):
+            self._write_two_copies(transport)
+        self.assertEqual(native.posted, [])
 
 
 class TestMoriDsaStateElision(unittest.TestCase):

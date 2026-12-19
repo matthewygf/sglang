@@ -19,6 +19,13 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 )
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    install_mori_stub,
+    mori_prefill_manager,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -269,6 +276,7 @@ class TestPdRoleSwitchStartupValidation(unittest.TestCase):
 import threading  # noqa: E402
 import time  # noqa: E402
 
+import numpy as np  # noqa: E402
 import zmq  # noqa: E402
 
 try:
@@ -521,6 +529,85 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # (this is what keeps teardown / role switch from hanging).
         thread.join(timeout=2.0)
         self.assertFalse(thread.is_alive(), "bootstrap thread leaked past stop")
+
+
+class _ShortJoinThread(threading.Thread):
+    # Shortens teardown's 3 s join; the thread is held either way.
+    def join(self, timeout=None):
+        super().join(timeout=0.05)
+
+
+class TestMoriTeardownKeepsLiveWritesRegistered(unittest.TestCase):
+    """teardown() deregisters MoRI's RDMA memory and closes ZMQ only once no
+    write, worker or drain can still touch them; otherwise the transport, its
+    live handles, the drain and ZMQ stay pinned after the manager is dropped."""
+
+    TIMEOUT_S = 10
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        install_mori_stub(cls)
+        from sglang.srt.disaggregation.mori import conn
+
+        cls.leaked = conn._LEAKED_ON_TEARDOWN
+
+    def test_teardown_closes_only_once_no_worker_drain_or_write_can_touch(self):
+        for lingering in (None, "worker", "drain"):
+            with self.subTest(lingering):
+                native = FakeNativeEngine(complete_on_wait=lingering != "worker")
+                posting, release = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+                mgr = mori_prefill_manager(native)
+                # A drain stuck past teardown's join, or the real one.
+                drain = mgr._drain_thread = (
+                    _ShortJoinThread(target=release.wait)
+                    if lingering == "drain"
+                    else threading.Thread(target=mgr._drain_loop)
+                )
+                drain.start()
+                self.addCleanup(mgr._drain_queue.put, None)
+                open_mori_sender(mgr, 7).send(np.arange(4, dtype=np.int32))
+                threads = [drain]
+                if lingering == "worker":
+                    native.on_batch_write = lambda _: (posting.set(), release.wait(10))
+                    (queue,) = mgr._transfer_queues
+                    worker = _ShortJoinThread(
+                        target=mgr._transfer_worker, args=(queue,)
+                    )
+                    mgr._worker_threads = [worker]
+                    threads.append(worker)
+                    worker.start()
+                    self.assertTrue(posting.wait(self.TIMEOUT_S))
+                else:
+                    run_mori_transfer_worker(mgr)
+                posted = set(mgr._live_handles)
+                num_leaked = len(self.leaked)
+
+                mgr.teardown()
+
+                leaked = self.leaked[num_leaked:]
+                del self.leaked[num_leaked:]
+                # Teardown itself stopped the drain once nothing could touch.
+                self.assertEqual(drain.is_alive(), lingering is not None)
+                release.set()
+                if lingering == "worker":
+                    mgr._drain_queue.put(None)
+                for thread in threads:
+                    # Thread.join: a _ShortJoinThread's own join gives up early.
+                    threading.Thread.join(thread, self.TIMEOUT_S)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(len(leaked), lingering is not None)
+                self.assertEqual(len(native.deregistered), lingering is None)
+                self.assertEqual(mgr.server_socket.close.called, lingering is None)
+                self.assertEqual(mgr._zmq_ctx.destroy.called, lingering is None)
+                if lingering is None:
+                    continue
+                transport, live_handles, kept_drain, *_ = leaked[0]
+                self.assertIs(transport, mgr.transport)
+                self.assertEqual(len(posted), lingering == "worker")
+                self.assertLessEqual(posted, live_handles)
+                self.assertIs(kept_drain, drain)
 
 
 class TestDPRoleSwitch(unittest.IsolatedAsyncioTestCase):

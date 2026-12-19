@@ -1,13 +1,16 @@
+import gc
 from array import array
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.fake.conn import FakeKVManager, FakeKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
@@ -37,6 +40,14 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import async_d2h
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    drain_mori_failures,
+    install_mori_stub,
+    mori_prefill_manager,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
@@ -685,6 +696,170 @@ class TestReleaseAfterSendsDrain(CustomTestCase):
                 ),
             ):
                 self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+
+
+def _failing_engine():
+    """A native engine whose every posted copy fails at once."""
+    native = FakeNativeEngine()
+    native.on_batch_write = lambda statuses: [
+        native.settle(status, failed=True) for status in statuses
+    ]
+    return native
+
+
+class TestMoriFailedChunkSettlement(CustomTestCase):
+    """A failed MoRI chunk frees its source rows exactly when no write of it
+    can still read them: at once when nothing is in flight, after the drain
+    when some is, and never when a write's outcome is unknown off RDMA."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        install_mori_stub(cls)
+
+    def _aborted_send(self, mgr, room, *chunks):
+        native = mgr.transport._cpp_engine
+        sender = open_mori_sender(mgr, room)
+        native.on_batch_write = lambda _: sender.abort()
+        for chunk in chunks:
+            sender.send(np.array(chunk, dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+        return sender
+
+    def test_a_drain_item_settles_once_when_another_item_poll_raises(self):
+        native = FakeNativeEngine()
+        mgr = mori_prefill_manager(native)
+        first = self._aborted_send(mgr, 7, [1, 2], [3, 4])
+        second = self._aborted_send(mgr, 8, [1, 2, 3, 4])
+        first_post, second_post = native.statuses
+        native.settle(first_post)
+        polled = mgr.transport.is_in_progress
+
+        def is_in_progress(handle):
+            if handle.transfer_status is second_post:
+                raise RuntimeError("injected poll failure")
+            return polled(handle)
+
+        with patch.object(mgr.transport, "is_in_progress", is_in_progress):
+            for _ in range(2):
+                drain_mori_failures(mgr)
+
+        record = first._send_record
+        self.assertEqual((record.queued, record.finished), (2, 2))
+        self.assertFalse(record.ack_poisoned)
+        self.assertTrue(first.source_quiescent())
+        self.assertFalse(second.source_quiescent())
+        self.assertTrue(second._send_record.ack_poisoned)
+        self.assertEqual(
+            [settlement.record for settlement in mgr._drain_pending],
+            [second._send_record],
+        )
+
+    def test_a_failed_chunk_whose_poll_raises_drains_instead_of_settling(self):
+        mgr = mori_prefill_manager(FakeNativeEngine())
+        with patch.object(
+            mgr.transport, "is_in_progress", side_effect=RuntimeError("poll")
+        ):
+            sender = self._aborted_send(mgr, 7, [1, 2, 3, 4])
+
+        record = sender._send_record
+        self.assertFalse(sender.source_quiescent())
+        self.assertEqual(mgr._drain_queue.qsize(), 1)
+        self.assertEqual((record.ack_poisoned, record.quarantined), (True, False))
+        mgr.transport._cpp_engine.settle_all()
+        drain_mori_failures(mgr)
+        self.assertTrue(sender.source_quiescent())
+
+    def test_only_a_write_of_unknown_outcome_off_rdma_quarantines_the_source(self):
+        """A failure before any post frees the rows at once, even off RDMA; a
+        write in flight frees them once it settles; XGMI can fail a batch whose
+        enqueued prefix still runs, so a failed or ambiguous post off RDMA pins
+        them for good."""
+        for name, make_engine, rdma_only, broken_peer, at_once, quarantined in (
+            ("missing peer, XGMI", FakeNativeEngine, False, "missing", True, False),
+            ("aux layout, XGMI", FakeNativeEngine, False, "layout", True, False),
+            (
+                "accepted then raised, RDMA",
+                lambda: FakeNativeEngine(raise_at=1, accepted=True),
+                True,
+                None,
+                False,
+                False,
+            ),
+            (
+                "raised, XGMI",
+                lambda: FakeNativeEngine(raise_at=1),
+                False,
+                None,
+                False,
+                True,
+            ),
+            ("failed, RDMA", _failing_engine, True, None, True, False),
+            ("failed, XGMI", _failing_engine, False, None, False, True),
+        ):
+            with self.subTest(name):
+                native = make_engine()
+                mgr = mori_prefill_manager(native, num_layers=2, rdma_only=rdma_only)
+                if broken_peer == "missing":
+                    mgr.decode_kv_args_table.clear()
+                elif broken_peer == "layout":
+                    mgr.decode_kv_args_table["decode"].aux_layout_error = "mismatch"
+                sender = open_mori_sender(mgr, 7)
+                sender.send(np.array([1, 2, 3, 4], dtype=np.int32))
+                run_mori_transfer_worker(mgr)
+
+                self.assertEqual(mgr.request_status[7], KVPoll.Failed)
+                self.assertEqual(sender.source_quiescent(), at_once)
+                native.settle_all()
+                drain_mori_failures(mgr)
+                self.assertEqual(sender._send_record.quarantined, quarantined)
+                self.assertEqual(sender.source_quiescent(), not quarantined)
+                self.assertEqual(mgr.has_unquiesced_source_leases(), quarantined)
+                self.assertEqual(bool(mgr._live_handles), quarantined)
+
+    def test_a_late_drain_failure_or_poll_error_off_rdma_quarantines_the_source(self):
+        """A write the drain holds that then fails or cannot be polled is as
+        unsafe as at failure time: off RDMA, XGMI may still run its enqueued
+        prefix, so the source stays pinned for good and the drain drops the
+        chunk; on RDMA a failed write settles and a poll error retries. Either
+        way decode's ABORT is never ACKed."""
+        for rdma_only in (False, True):
+            for late in ("failed", "unknown"):
+                with self.subTest(rdma_only=rdma_only, late=late):
+                    native = FakeNativeEngine()
+                    mgr = mori_prefill_manager(native, rdma_only=rdma_only)
+                    sender = self._aborted_send(mgr, 7, [1, 2, 3, 4])
+                    record = sender._send_record
+                    mgr._on_abort_notification(
+                        AbortNotification(7, "decode-host", 1, 1)
+                    )
+                    (posted,) = native.statuses
+                    self.assertTrue(posted.InProgress())
+                    if late == "failed":
+                        posted.SetCode(native.codes.ERR_GPU_OP)
+                    else:
+                        mgr.transport.is_in_progress = Mock(
+                            side_effect=RuntimeError("poll")
+                        )
+                    del posted
+                    for _ in range(2):
+                        drain_mori_failures(mgr)
+                    gc.collect()
+
+                    retrying = rdma_only and late == "unknown"
+                    self.assertTrue(record.ack_poisoned)
+                    self.assertEqual(record.quarantined, not rdma_only)
+                    self.assertEqual(
+                        sender.source_quiescent(), rdma_only and late == "failed"
+                    )
+                    self.assertEqual(
+                        [settlement.record for settlement in mgr._drain_pending],
+                        [record] if retrying else [],
+                    )
+                    mgr._send_abort_ack.assert_not_called()
+                    if not rdma_only:
+                        self.assertEqual(len(mgr._live_handles), 1)
+                        self.assertEqual(len(native.statuses), 1)
 
 
 if __name__ == "__main__":
