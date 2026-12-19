@@ -263,6 +263,7 @@ class TestReceiverControlMessages(CustomTestCase):
         prefill._peers = {}
         prefill.transport.import_registration = Mock()
         prefill.transfer_lock = threading.Lock()
+        prefill._submission_local = SimpleNamespace(settlement=None)
         prefill.request_status[17] = KVPoll.WaitingForInput
         prefill.send_kvcache = Mock(return_value=[])
         prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)
@@ -313,7 +314,7 @@ class TestReceiverControlMessages(CustomTestCase):
         prefill._peers = {
             info.engine_key: SimpleNamespace(keys=decode._local_keys, remote=object())
         }
-        prefill._submission_local = SimpleNamespace(statuses=None)
+        prefill._submission_local = SimpleNamespace(settlement=None)
         prefill.transport.write_all = Mock(return_value=[])
         prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=3, room=17)
         (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]

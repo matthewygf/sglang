@@ -2,6 +2,7 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -37,6 +38,15 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.device import async_d2h
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    UnownedMoriEngine,
+    drain_mori_failures,
+    mori_prefill_manager,
+    mori_stub,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
 from sglang.test.test_utils import CustomTestCase
 
@@ -685,6 +695,92 @@ class TestReleaseAfterSendsDrain(CustomTestCase):
                 ),
             ):
                 self.assertTrue(scheduler._retire_aborted_prefill_result(req))
+
+
+class TestMoriFailedChunkSettlement(CustomTestCase):
+    """A failed MoRI chunk frees its source rows exactly when no write of it
+    can still read them: at once when nothing was posted, after the drain when
+    some were, and never when a write may be in flight without a status."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def _abort_on_post(self, native, sender):
+        def abort(_statuses):
+            native.on_batch_write = None
+            sender.abort()
+
+        native.on_batch_write = abort
+
+    def test_a_drain_item_settles_once_when_another_item_poll_raises(self):
+        """One failing poll must not abort the drain pass after an earlier item
+        settled, or that item settles again and its record counts a send done
+        while another still reads its rows."""
+        native = FakeNativeEngine()
+        mgr = mori_prefill_manager(native)
+        first = open_mori_sender(mgr, 7)
+        self._abort_on_post(native, first)
+        first.send(np.array([1, 2], dtype=np.int32))
+        first.send(np.array([3, 4], dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+        second = open_mori_sender(mgr, 8)
+        self._abort_on_post(native, second)
+        second.send(np.array([1, 2, 3, 4], dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+        first_post, second_post = native.statuses
+        native.settle(first_post)
+        polled = mgr.transport.is_in_progress
+
+        def is_in_progress(handle):
+            if handle.transfer_status is second_post:
+                raise RuntimeError("injected poll failure")
+            return polled(handle)
+
+        with patch.object(mgr.transport, "is_in_progress", is_in_progress):
+            for _ in range(2):
+                drain_mori_failures(mgr)
+
+        record = first._send_record
+        self.assertEqual((record.queued, record.finished), (2, 2))
+        self.assertTrue(first.source_quiescent())
+        self.assertFalse(second.source_quiescent())
+        self.assertEqual(
+            [item.settlement.record for item in mgr._drain_pending],
+            [second._send_record],
+        )
+
+    def test_only_an_untracked_write_quarantines_the_source(self):
+        """A failure before any post, or a native raise that proves the copy it
+        raised on unposted, frees the rows once the posted writes settle; a raise
+        that may hide a posted write's status pins them for good."""
+        native = FakeNativeEngine()
+        for name, engine, aux_layout_error, settles_at_once, quarantined in (
+            ("aux layout", native, "layout mismatch", True, False),
+            ("partial post", FakeNativeEngine(raise_at_copy=1), None, False, False),
+            ("hidden status", UnownedMoriEngine(), None, False, True),
+        ):
+            with self.subTest(name):
+                mgr = mori_prefill_manager(engine, num_layers=2)
+                mgr.decode_kv_args_table["decode"].aux_layout_error = aux_layout_error
+                sender = open_mori_sender(mgr, 7)
+                sender.send(np.array([1, 2, 3, 4], dtype=np.int32))
+                run_mori_transfer_worker(mgr)
+
+                self.assertEqual(mgr.request_status[7], KVPoll.Failed)
+                self.assertEqual(sender.source_quiescent(), settles_at_once)
+                if isinstance(engine, FakeNativeEngine):
+                    engine.settle_all()
+                drain_mori_failures(mgr)
+                self.assertEqual(mgr.quarantined_source_lease_count(), quarantined)
+                self.assertEqual(sender.source_quiescent(), not quarantined)
+                self.assertEqual(sender.source_send_done(0), not quarantined)
+                self.assertEqual(mgr.has_unquiesced_source_leases(), quarantined)
+                self.assertFalse(mgr._live_handles)
 
 
 if __name__ == "__main__":

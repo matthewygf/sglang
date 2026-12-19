@@ -30,6 +30,14 @@ from sglang.srt.mem_cache.kv.alloc import signals as signals_mod
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease, signals_of
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    drain_mori_failures,
+    mori_prefill_manager,
+    mori_stub,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -113,6 +121,79 @@ class TestSendCompletion(CustomTestCase):
         manager.note_send_finished(6, old)
         self.assertFalse(prefill._send_done(queued))
         self.assertEqual(manager.send_counts(6), (1, 0))
+
+
+class TestMoriSendCompletion(CustomTestCase):
+    """A MoRI send ends when its sender's own writes settle: on the shard worker
+    while healthy, and through the drain once its room failed or was reused."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def test_a_healthy_chunk_settles_on_its_shard_worker_before_success(self):
+        """The shard worker waits out each chunk before posting the next, and
+        settles the last before Success: a scheduler seeing Success frees rows
+        no write reads, and the drain never sees a healthy chunk."""
+        native = FakeNativeEngine(complete_on_wait=True)
+        mgr = mori_prefill_manager(native)
+        sender = open_mori_sender(mgr, 7)
+        earlier_done = []
+        native.on_batch_write = lambda _: earlier_done.append(
+            [status.Succeeded() for status in native.statuses[:-1]]
+        )
+        quiescent_at_status = []
+        mgr.send_kv_status_message.side_effect = lambda **_: quiescent_at_status.append(
+            sender.source_quiescent()
+        )
+        sender.send(np.array([1, 2], dtype=np.int32))
+        sender.send(np.array([3, 4], dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+
+        self.assertEqual(earlier_done, [[], [True]])
+        self.assertEqual(mgr.request_status[7], KVPoll.Success)
+        self.assertEqual(quiescent_at_status, [True])
+        self.assertTrue(mgr._drain_queue.empty())
+        self.assertFalse(mgr._drain_pending)
+        self.assertFalse(mgr._live_handles)
+
+    def test_a_send_stays_unfinished_across_failure_clear_and_reuse(self):
+        """The room's status and counts say nothing of a send once it failed,
+        was cleared or reopened by another request; only the sender's own
+        record does, once the write settles."""
+        native = FakeNativeEngine()
+        mgr = mori_prefill_manager(native, num_layers=2)
+        sender = open_mori_sender(mgr, 7)
+        queued_before = sender.source_send_count()
+
+        def abort(_statuses):
+            native.on_batch_write = None
+            sender.abort()
+
+        native.on_batch_write = abort
+        sender.send(np.array([1, 2], dtype=np.int32))
+        # Skipped once the room failed, so it settles before the first send.
+        sender.send(np.array([3, 4], dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+
+        # The abort landed mid-chunk: its other layer is never posted.
+        self.assertEqual(len(native.batch_writes), 1)
+        self.assertEqual(mgr.request_status[7], KVPoll.Failed)
+        self.assertFalse(sender.source_send_done(queued_before))
+        sender.clear()
+        self.assertFalse(sender.source_send_done(queued_before))
+        successor = open_mori_sender(mgr, 7)
+        self.assertEqual(mgr.send_counts(7), (0, 0))
+        self.assertTrue(successor.source_send_done(successor.source_send_count()))
+        drain_mori_failures(mgr)
+        self.assertFalse(sender.source_send_done(queued_before))
+        native.settle_all()
+        drain_mori_failures(mgr)
+        self.assertTrue(sender.source_send_done(queued_before))
 
 
 class TestNetworkTransferWaiter(CustomTestCase):

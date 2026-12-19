@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -42,6 +43,14 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    drain_mori_failures,
+    mori_prefill_manager,
+    mori_stub,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     leaving_retirer,
@@ -1095,6 +1104,84 @@ class TaggedAbortNotificationScenarios:
                 [b"STAGING_REQ", str(self.room).encode()]
             )
         )
+
+
+class TestMoriStaleLifecycle(CustomTestCase):
+    """A MoRI room reopened by a new request belongs to it alone: the earlier
+    lifecycle's worker or drain can neither conclude, poison nor ACK it, and an
+    ABORT of the cleared lifecycle still waits for that lifecycle's writes."""
+
+    ROOM = 9
+    TARGET = AckTarget("decode-host", 1, ABORT_GENERATION)
+    TIMEOUT_S = 10
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def _abort(self, mgr):
+        mgr._on_abort_notification(
+            AbortNotification(self.ROOM, "decode-host", 1, ABORT_GENERATION)
+        )
+
+    def test_a_worker_paused_before_concluding_never_touches_the_reopened_room(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                native = FakeNativeEngine()
+                native.on_batch_write = lambda statuses: native.settle(
+                    statuses[0], failed=failed
+                )
+                mgr = mori_prefill_manager(native)
+                first = open_mori_sender(mgr, self.ROOM)
+                first.send(np.arange(4, dtype=np.int32))
+                paused, resume = threading.Event(), threading.Event()
+                conclude = mgr._conclude_for_record
+
+                def conclude_after_reopen(*args, **kwargs):
+                    paused.set()
+                    resume.wait(self.TIMEOUT_S)
+                    conclude(*args, **kwargs)
+
+                mgr._conclude_for_record = conclude_after_reopen
+                worker = threading.Thread(target=run_mori_transfer_worker, args=(mgr,))
+                worker.start()
+                self.assertTrue(paused.wait(self.TIMEOUT_S))
+                first.clear()
+                open_mori_sender(mgr, self.ROOM)
+                resume.set()
+                worker.join(self.TIMEOUT_S)
+
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(mgr.request_status[self.ROOM], KVPoll.WaitingForInput)
+                self.assertNotIn(self.ROOM, mgr.failure_records)
+                mgr.send_kv_status_message.assert_not_called()
+                self._abort(mgr)
+                mgr._send_abort_ack.assert_called_once_with(self.ROOM, self.TARGET)
+
+    def test_an_abort_after_clear_waits_for_the_cleared_lifecycles_write(self):
+        native = FakeNativeEngine()
+        mgr = mori_prefill_manager(native)
+        sender = open_mori_sender(mgr, self.ROOM)
+
+        def abort(_statuses):
+            native.on_batch_write = None
+            sender.abort()
+
+        native.on_batch_write = abort
+        sender.send(np.arange(4, dtype=np.int32))
+        run_mori_transfer_worker(mgr)
+        sender.clear()
+        self._abort(mgr)
+        drain_mori_failures(mgr)
+
+        mgr._send_abort_ack.assert_not_called()
+        native.settle_all()
+        drain_mori_failures(mgr)
+        mgr._send_abort_ack.assert_called_once_with(self.ROOM, self.TARGET)
 
 
 if __name__ == "__main__":
