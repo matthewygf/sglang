@@ -30,6 +30,14 @@ from sglang.srt.mem_cache.kv.alloc import signals as signals_mod
 from sglang.srt.mem_cache.kv.alloc.page_usage import Consumer
 from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease, signals_of
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mori_stub import (
+    FakeNativeEngine,
+    drain_mori_failures,
+    mori_prefill_manager,
+    mori_stub,
+    open_mori_sender,
+    run_mori_transfer_worker,
+)
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -113,6 +121,76 @@ class TestSendCompletion(CustomTestCase):
         manager.note_send_finished(6, old)
         self.assertFalse(prefill._send_done(queued))
         self.assertEqual(manager.send_counts(6), (1, 0))
+
+
+class TestMoriSendCompletion(CustomTestCase):
+    """A MoRI send ends when its sender's own writes settle: on the shard worker
+    while healthy, and through the drain once its room failed or was reused."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            cls.addClassCleanup(stub.stop)
+
+    def test_a_healthy_chunk_settles_on_its_shard_worker_before_success(self):
+        """The shard worker waits out each chunk before posting the next, and
+        settles the last before Success: a scheduler seeing Success frees rows
+        no write reads, and the drain never sees a healthy chunk."""
+        for rdma_only in (True, False):
+            with self.subTest(rdma_only=rdma_only):
+                native = FakeNativeEngine(complete_on_wait=True)
+                mgr = mori_prefill_manager(native, rdma_only=rdma_only)
+                sender = open_mori_sender(mgr, 7)
+                settled_at_post = []
+                native.on_batch_write = lambda _: settled_at_post.append(
+                    sender._send_record.finished
+                )
+                quiescent_at_status = []
+                mgr.send_kv_status_message.side_effect = lambda **_: (
+                    quiescent_at_status.append(sender.source_quiescent())
+                )
+                sender.send(np.array([1, 2], dtype=np.int32))
+                sender.send(np.array([3, 4], dtype=np.int32))
+                run_mori_transfer_worker(mgr)
+
+                self.assertEqual(settled_at_post, [0, 1])
+                self.assertEqual(mgr.request_status[7], KVPoll.Success)
+                self.assertEqual(quiescent_at_status, [True])
+                self.assertTrue(mgr._drain_queue.empty())
+                self.assertFalse(mgr._live_handles)
+
+    def test_a_send_stays_unfinished_across_failure_clear_reuse_and_quarantine(self):
+        """The room's status and counts say nothing of a send once it failed,
+        was cleared or reopened by another request; only the sender's own
+        record does, once the write settles, and never once quarantined."""
+        for rdma_only in (True, False):
+            with self.subTest(rdma_only=rdma_only):
+                native = FakeNativeEngine(raise_at=0, accepted=True)
+                mgr = mori_prefill_manager(native, num_layers=2, rdma_only=rdma_only)
+                sender = open_mori_sender(mgr, 7)
+                queued_before = sender.source_send_count()
+                sender.send(np.array([1, 2], dtype=np.int32))
+                # Skipped once the room failed.
+                sender.send(np.array([3, 4], dtype=np.int32))
+                run_mori_transfer_worker(mgr)
+
+                self.assertEqual(len(native.posted), 1)
+                self.assertEqual(mgr.request_status[7], KVPoll.Failed)
+                self.assertFalse(sender.source_send_done(queued_before))
+                sender.clear()
+                self.assertFalse(sender.source_send_done(queued_before))
+                successor = open_mori_sender(mgr, 7)
+                self.assertEqual(mgr.send_counts(7), (0, 0))
+                self.assertTrue(
+                    successor.source_send_done(successor.source_send_count())
+                )
+                native.settle_all()
+                drain_mori_failures(mgr)
+                # Off RDMA the raise may hide a posted write: pinned for good.
+                self.assertEqual(sender.source_send_done(queued_before), rdma_only)
 
 
 class TestNetworkTransferWaiter(CustomTestCase):

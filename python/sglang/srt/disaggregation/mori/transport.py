@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 from mori.cpp import TransferStatus
@@ -48,6 +48,15 @@ class MoriHandle(Handle):
         self.transfer_status = transfer_status
 
 
+class _MoriNativeWriteError(RuntimeError):
+    """The engine raised inside a batch write. With ``proven_no_untracked`` a
+    copy whose status stayed INIT posted no work request."""
+
+    def __init__(self, message: str, *, proven_no_untracked: bool):
+        super().__init__(message)
+        self.proven_no_untracked = proven_no_untracked
+
+
 class _ConvertedRanges(threading.local):
     # The ranges array this thread last converted for batch_write, a copy of its
     # values to catch an in-place change, and the converted lists.
@@ -63,9 +72,14 @@ class MoriTransport(Transport):
     wait_all() and wait() block in the engine.
     """
 
-    def __init__(self, *, engine):
+    def __init__(self, *, engine, rdma_only: bool = False):
         # One engine per KVManager, owned here: close() drops it.
         self._engine = engine
+        # mori.io.IOEngine's native engine: its batch_write loses statuses on a raise.
+        self._cpp_engine = engine._engine
+        # Only RDMA marks a copy IN_PROGRESS before posting it, so an INIT copy
+        # is unposted; XGMI may fail a copy whose prefix is still enqueued.
+        self.rdma_only = rdma_only
         self._engine_desc = engine.get_engine_desc()
         # The MemoryDesc each key is registered with; None for a zero-length key.
         self._registrations: Dict[BufferKey, Optional[MemoryDesc]] = {}
@@ -88,6 +102,9 @@ class MoriTransport(Transport):
             what=f"Mori IOEngine({engine_key!r}, host={host!r})",
         )
         poll_mode = PollCqMode.POLLING
+        # As MoRI's IsAutoXgmiEnabled(): "0" lets the engine move a same-node
+        # write over XGMI instead of the RDMA backend created below.
+        rdma_only = os.environ.get("MORI_DISABLE_AUTO_XGMI", "")[:1] != "0"
 
         qp_per_transfer = envs.SGLANG_MORI_QP_PER_TRANSFER.get()
         post_batch_size = envs.SGLANG_MORI_POST_BATCH_SIZE.get()
@@ -112,7 +129,7 @@ class MoriTransport(Transport):
             num_worker_threads,
             poll_mode.name,
         )
-        return cls(engine=engine)
+        return cls(engine=engine, rdma_only=rdma_only)
 
     @property
     def engine_key(self) -> str:
@@ -177,21 +194,38 @@ class MoriTransport(Transport):
         )[0]
 
     def write_all(
-        self, remote: MoriRemoteBuffers, copies: Sequence[Copy]
+        self,
+        remote: MoriRemoteBuffers,
+        copies: Sequence[Copy],
+        *,
+        on_handles: Optional[Callable[[Sequence[MoriHandle]], None]] = None,
     ) -> List[MoriHandle]:
-        """Post the copies in one batch_write, with a transfer uid and a handle
-        per copy."""
+        """Post the copies in one batch write, with a transfer uid and a handle
+        per copy. ``on_handles`` sees the handles before the engine can post
+        any; it may raise to post nothing. Raises _MoriNativeWriteError when
+        the engine does."""
+        if self._cpp_engine is None:
+            raise RuntimeError("Caller-owned TransferStatus BatchWrite unavailable")
         uids = [self._engine.allocate_transfer_uid() for _ in copies]
         lists = [self._batch_lists(c.ranges) for c in copies]
-        statuses = self._engine.batch_write(
+        args = (
             [self._registrations[c.src] for c in copies],
             [src_offsets for src_offsets, _, _ in lists],
             [remote.descs[c.dst] for c in copies],
             [dst_offsets for _, dst_offsets, _ in lists],
             [lengths for _, _, lengths in lists],
-            uids,
         )
-        return [MoriHandle(status) for status in statuses]
+        statuses = [TransferStatus() for _ in copies]
+        handles = [MoriHandle(status) for status in statuses]
+        if on_handles is not None:
+            on_handles(handles)
+        try:
+            self._cpp_engine.BatchWrite(*args, statuses, uids)
+        except Exception as exc:
+            raise _MoriNativeWriteError(
+                str(exc), proven_no_untracked=self.rdma_only
+            ) from exc
+        return handles
 
     def _batch_lists(self, ranges: np.ndarray) -> List[List[int]]:
         """ranges.T.tolist(), reusing this thread's last conversion when the same
@@ -213,7 +247,20 @@ class MoriTransport(Transport):
             return Result(
                 Status.FAILED, reason=f"KV transfer failed: {status.Message()}"
             )
+        if status.Init():
+            # Never posted, so nothing reached the peer.
+            return Result(
+                Status.FAILED, reason="KV transfer status remained INIT (not posted)"
+            )
         return _DONE
+
+    def is_in_progress(self, handle: MoriHandle) -> bool:
+        """Whether a posted work request of the handle may still run."""
+        return handle.transfer_status.InProgress()
+
+    def is_unposted(self, handle: MoriHandle) -> bool:
+        """Whether the engine never started posting the handle's copy."""
+        return handle.transfer_status.Init()
 
     def wait_all(self, handles: Sequence[MoriHandle], *, timeout_ms: int) -> Result:
         """Block up to timeout_ms for every handle to settle. As with
@@ -233,6 +280,8 @@ class MoriTransport(Transport):
         for status in statuses:
             if status.Failed():
                 return f"KV transfer failed: {status.Message()}"
+            if status.Init():
+                return "KV transfer status remained INIT (not posted)"
         return "KV transfer failed due to unknown reason"
 
     def wait(self, handles: Sequence[MoriHandle]) -> None:
@@ -253,3 +302,4 @@ class MoriTransport(Transport):
         finally:
             self._registrations.clear()
             self._engine = None
+            self._cpp_engine = None

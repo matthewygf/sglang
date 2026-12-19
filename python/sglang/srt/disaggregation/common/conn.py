@@ -283,6 +283,9 @@ class CommonKVManager(BaseKVManager):
     # without teardown never flips it.
     _stopped: bool = False
     defer_decode_allocation: bool = False
+    # Whether a sender's own record alone proves no posted write still reads
+    # its rows, also once its room failed, was cleared or reopened.
+    tracks_source_leases: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
@@ -851,6 +854,14 @@ class CommonKVManager(BaseKVManager):
             self.deferred_bootstrap.awaits_release(bootstrap_room)
         )
 
+    def has_unquiesced_source_leases(self) -> bool:
+        """Whether a posted write may still read the rows of some sender."""
+        return False
+
+    def quarantined_source_lease_count(self) -> int:
+        """Senders whose rows a write of unknown outcome pins for good."""
+        return 0
+
     def staging_holds_success(self, bootstrap_room: int) -> bool:
         # With deferred allocation, also wait for worker cleanup (the zero
         # entry is only removed after cleanup) before the room can be reused.
@@ -1164,30 +1175,37 @@ class CommonKVManager(BaseKVManager):
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
-            current = self.request_status.get(bootstrap_room)
-            if current is None:
-                # Only an opening status may create a room; anything else would
-                # resurrect a cleared one. A new room drops stale deferred-ACK state.
-                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
-                    self._deferred_ack_targets.pop(bootstrap_room, None)
-                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                    self._pop_staging_outstanding(bootstrap_room)
-                    self._forget_sends(bootstrap_room)
-                    if isinstance(self.request_status, PPConsensusStore):
-                        self.request_status.pop(_pp_abort_key(bootstrap_room), None)
-                        self.request_status.pop(_pp_held_key(bootstrap_room), None)
-                    self.request_status[bootstrap_room] = status
-                return
-            if status != KVPoll.Failed:
-                if current != KVPoll.Failed:
-                    # Failed is terminal and sorts lowest, so max() must not see it.
-                    self.request_status[bootstrap_room] = max(current, status)
-                return
-            self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is None:
-                return
-            notification = self.deferred_bootstrap.fail(bootstrap_room)
+            notification = self._update_status_locked(bootstrap_room, status)
         self._notify_bootstrap(bootstrap_room, notification)
+
+    def _update_status_locked(
+        self, bootstrap_room: int, status: KVPoll
+    ) -> BootstrapNotification:
+        """update_status under _status_lock; the caller sends the returned
+        bootstrap notification once it has released every lock."""
+        current = self.request_status.get(bootstrap_room)
+        if current is None:
+            # Only an opening status may create a room; anything else would
+            # resurrect a cleared one. A new room drops stale deferred-ACK state.
+            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                self._deferred_ack_targets.pop(bootstrap_room, None)
+                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                self._pop_staging_outstanding(bootstrap_room)
+                self._forget_sends(bootstrap_room)
+                if isinstance(self.request_status, PPConsensusStore):
+                    self.request_status.pop(_pp_abort_key(bootstrap_room), None)
+                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
+                self.request_status[bootstrap_room] = status
+            return None
+        if status != KVPoll.Failed:
+            if current != KVPoll.Failed:
+                # Failed is terminal and sorts lowest, so max() must not see it.
+                self.request_status[bootstrap_room] = max(current, status)
+            return None
+        self.request_status[bootstrap_room] = KVPoll.Failed
+        if self.deferred_bootstrap is None:
+            return None
+        return self.deferred_bootstrap.fail(bootstrap_room)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -1477,23 +1495,9 @@ class CommonKVManager(BaseKVManager):
             # re-create it in request_status and leave a failure record that a
             # request reusing this bootstrap_room would adopt as its own.
             return None
-        if status == KVPoll.Success:
-            with self.failure_lock:
-                recorded = self.failure_records.get(bootstrap_room)
-            if recorded is not None:
-                status = KVPoll.Failed
-                failure_reason = recorded
-            elif self.request_status.get(bootstrap_room) == KVPoll.Failed:
-                status = KVPoll.Failed
-                failure_reason = (
-                    failure_reason or "Room marked Failed before the transfer ended"
-                )
-        if status == KVPoll.Failed:
-            with self.failure_lock:
-                # Keep the first root cause; later callers see the symptom.
-                failure_reason = self.failure_records.setdefault(
-                    bootstrap_room, failure_reason or "KV transfer failed"
-                )
+        status, failure_reason = self._resolve_conclusion(
+            bootstrap_room, status, failure_reason
+        )
 
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
@@ -1517,6 +1521,30 @@ class CommonKVManager(BaseKVManager):
             failure_reason=failure_reason,
         )
         return status
+
+    def _resolve_conclusion(
+        self, bootstrap_room: int, status: KVPoll, failure_reason: Optional[str]
+    ) -> Tuple[KVPoll, Optional[str]]:
+        """The status a conclusion emits: Success downgrades to Failed after a
+        recorded failure, and a failure keeps the room's first root cause."""
+        if status == KVPoll.Success:
+            with self.failure_lock:
+                recorded = self.failure_records.get(bootstrap_room)
+            if recorded is not None:
+                status = KVPoll.Failed
+                failure_reason = recorded
+            elif self.request_status.get(bootstrap_room) == KVPoll.Failed:
+                status = KVPoll.Failed
+                failure_reason = (
+                    failure_reason or "Room marked Failed before the transfer ended"
+                )
+        if status == KVPoll.Failed:
+            with self.failure_lock:
+                # Keep the first root cause; later callers see the symptom.
+                failure_reason = self.failure_records.setdefault(
+                    bootstrap_room, failure_reason or "KV transfer failed"
+                )
+        return status, failure_reason
 
     def conclude_failure(
         self,
@@ -3257,6 +3285,20 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+
+    def source_quiescent(self) -> bool:
+        """Whether no write this sender posted can still read its rows; only
+        meaningful when the manager tracks source leases."""
+        return True
+
+    def source_send_count(self) -> int:
+        """This sender's sends queued so far, under source-lease tracking."""
+        return 0
+
+    def source_send_done(self, queued_before: int) -> bool:
+        """Whether this sender's send queued after ``queued_before`` others no
+        longer reads its rows, under source-lease tracking."""
+        return True
 
     def failed_by_requested_abort(self) -> bool:
         if isinstance(self.kv_mgr.request_status, PPConsensusStore):
