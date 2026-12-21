@@ -375,6 +375,13 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # Immutable defaults so __new__-constructed unit-test fixtures stay valid.
+    selective_load_fence = False
+    _selective_load_calls: int = 0
+    _selective_load_relaxed: int = 0
+    _selective_load_d2h_waits: int = 0
+    _selective_load_fwd_waits: int = 0
+    _pending_d2h_events: tuple = ()
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
 
@@ -473,6 +480,12 @@ class HiCacheController:
         self.load_fence_stream = None
         self.write_fence_stream = None
         self.forward_on_fence_stream = False
+        self.selective_load_fence = False
+        self._selective_load_calls = 0
+        self._selective_load_relaxed = 0
+        self._selective_load_d2h_waits = 0
+        self._selective_load_fwd_waits = 0
+        self._pending_d2h_events: tuple = ()
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1137,11 +1150,46 @@ class HiCacheController:
         )
         return plan
 
+    def record_d2h_event(self, event) -> None:
+        if event is None:
+            return
+        live = [ev for ev in self._pending_d2h_events if not ev.query()]
+        if all(existing is not event for existing in live):
+            live.append(event)
+        self._pending_d2h_events = tuple(live)
+
+    def _live_d2h_events(self) -> tuple:
+        live = tuple(ev for ev in self._pending_d2h_events if not ev.query())
+        self._pending_d2h_events = live
+        return live
+
+    def _can_use_selective_load_fence(self) -> bool:
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
+
+        allocator = self.mem_pool_device_allocator
+        if isinstance(allocator, SWATokenToKVPoolAllocator) and allocator.swa_req_ring:
+            return False
+        if not isinstance(
+            allocator, (PagedTokenToKVPoolAllocator, SWATokenToKVPoolAllocator)
+        ):
+            return False
+        return (
+            self.selective_load_fence
+            and self.forward_on_fence_stream
+            and self.kv_storage is None
+            and forward_steps_of(allocator) is not None
+        )
+
     def reset(self):
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
 
+        for ev in self._pending_d2h_events:
+            ev.synchronize()
+        self._pending_d2h_events = ()
         self.write_queue.clear()
         self.load_queue.clear()
         self.ack_write_queue.clear()
@@ -1208,6 +1256,7 @@ class HiCacheController:
                 completion.finish_event, transfers, writes=False
             )
 
+        self.record_d2h_event(completion.finish_event)
         self.ack_write_queue.append(
             HiCacheAck(
                 start_event=completion.start_event,
@@ -1338,12 +1387,27 @@ class HiCacheController:
         producer_event.start_event.record()
 
         if self.load_fence_stream is not None:
-            # in overlap scheduling, reclaimed pages might still be written by the forward thread
-            # therefore a fence is needed for loading thread to prevent memory corruption
-            # todo: it's possible to use a finer-grained fence
-            self.l2_transfer_engine.host_to_device_stream.wait_stream(
-                self.load_fence_stream
-            )
+            if self._can_use_selective_load_fence():
+                h2d_stream = self.l2_transfer_engine.host_to_device_stream
+                d2h_events = self._live_d2h_events()
+                load_events = self.mem_pool_device_allocator.pending_load_events()
+                for ev in d2h_events:
+                    h2d_stream.wait_event(ev)
+                for ev in load_events:
+                    h2d_stream.wait_event(ev)
+                self._selective_load_calls += 1
+                if d2h_events:
+                    self._selective_load_d2h_waits += 1
+                if load_events:
+                    self._selective_load_fwd_waits += 1
+                if not d2h_events and not load_events:
+                    self._selective_load_relaxed += 1
+            else:
+                # in overlap scheduling, reclaimed pages might still be written by the forward thread
+                # therefore a fence is needed for loading thread to prevent memory corruption
+                self.l2_transfer_engine.host_to_device_stream.wait_stream(
+                    self.load_fence_stream
+                )
 
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers

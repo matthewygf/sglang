@@ -2575,10 +2575,13 @@ class UnifiedRadixCache(BasePrefixCache):
         write_host, write_device, write_pools = controller._move_write_operation(
             operation
         )
-        return controller.l2_transfer_engine.submit_device_to_host(
+        completion = controller.l2_transfer_engine.submit_device_to_host(
             controller._l2_transfers(write_host, write_device, write_pools),
             after_stream=after_stream,
         )
+        if hasattr(controller, "record_d2h_event"):
+            controller.record_d2h_event(completion.finish_event)
+        return completion
 
     def restore_kv_cache(self, req: Req, backup: RetractionBackup) -> None:
         self.start_restore_kv_cache(req, backup)

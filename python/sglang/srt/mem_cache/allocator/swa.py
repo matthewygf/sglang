@@ -198,6 +198,31 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             or self.swa_attn_allocator.frees_act_at_once
         )
 
+    def attach_forward_steps(self) -> None:
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
+
+        if (
+            self._swa_req_ring
+            or not isinstance(self.full_attn_allocator, PagedTokenToKVPoolAllocator)
+            or not isinstance(self.swa_attn_allocator, PagedTokenToKVPoolAllocator)
+        ):
+            return
+        self.full_attn_allocator.sub_pool_name = "full"
+        self.swa_attn_allocator.sub_pool_name = "swa"
+        self.forward_steps = ForwardSteps(
+            (self.full_attn_allocator, self.swa_attn_allocator)
+        )
+
+    def pending_load_events(self) -> list:
+        events: list = []
+        for alloc in (self.full_attn_allocator, self.swa_attn_allocator):
+            if hasattr(alloc, "pending_load_events"):
+                for ev in alloc.pending_load_events():
+                    if all(existing is not ev for existing in events):
+                        events.append(ev)
+        return events
+
     def _members_follow_forward(self) -> bool:
         """Whether both pools free behind the forward stream, with no request ring."""
         return (
@@ -768,6 +793,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.clear()
 
     def clear(self):
+        if self.forward_steps is not None and self.forward_steps._events:
+            for ev in tuple(self.forward_steps._events.values()):
+                if ev is not None:
+                    ev.synchronize()
+            self.forward_steps._events.clear()
         self.swa_attn_allocator.clear()
         self.full_attn_allocator.clear()
         # Note: the last item is -1, we don't clear it, see the comment in __init__

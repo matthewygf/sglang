@@ -966,6 +966,9 @@ class Envs:
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
+    # Opt-in: track static paged/SWA physical page lifetimes with ForwardSteps so
+    # HiCache H2D loads into safe free pages can overlap the preceding forward.
+    SGLANG_HICACHE_SELECTIVE_LOAD_FENCE = EnvBool(False)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)

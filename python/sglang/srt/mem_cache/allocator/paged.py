@@ -25,6 +25,7 @@ from sglang.kernels.ops.memory.allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.kv.alloc.forward_steps import NO_PENDING_PAGES
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
@@ -169,11 +170,70 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 pass
         self.clear()
 
+    @property
+    def _pending_until_retire_pages(self) -> int:
+        return self._pending_until_retire.count
+
     def available_size(self):
-        return (len(self.free_pages) + self.num_staged_pages) * self.page_size
+        return (
+            len(self.free_pages)
+            + self.num_staged_pages
+            + self._pending_until_retire.count
+        ) * self.page_size
 
     def get_all_free_pages(self):
-        return torch.cat((self.free_pages, *self.staged_pages))
+        pending = self._pending_until_retire.pages()
+        return torch.cat((self.free_pages, *self.staged_pages, *pending))
+
+    def retire_forward(self, event) -> None:
+        # Static pools have no unified compaction ledger; drop completed settled events.
+        if self._pending_load_events:
+            self._pending_load_events = [
+                ev
+                for ev in self._pending_load_events
+                if ev is not event and not ev.query()
+            ]
+
+    def attach_forward_steps(self) -> None:
+        from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
+
+        self.sub_pool_name = getattr(self, "sub_pool_name", "paged")
+        self.forward_steps = ForwardSteps((self,))
+
+    def _append_ready_pages(self, *page_ids: torch.Tensor) -> None:
+        if self.need_sort:
+            self.staged_pages.extend(page_ids)
+            self.num_staged_pages += sum(ids.numel() for ids in page_ids)
+            if self._reuse_guard_event is not None:
+                # Events come from successive forwards on the same stream, so
+                # the latest also covers writes guarded by earlier events.
+                self._staged_guard_event = self._reuse_guard_event
+        else:
+            self.free_pages = torch.cat((*page_ids, self.free_pages))
+
+    def release_pending_through(self, processed_step: int) -> None:
+        ready, rest = self._pending_until_retire.processed_through(processed_step)
+        if not ready:
+            return
+        self._pending_until_retire = rest
+        self._append_ready_pages(*ready)
+
+    def _settle_pending(self, need_pages: int) -> None:
+        if not self._pending_until_retire or need_pages <= 0:
+            return
+        n = self._pending_until_retire.batches_for(need_pages)
+        chunks, events, rest = self._pending_until_retire.oldest(n)
+        self._pending_until_retire = rest
+        for ev in events:
+            if ev is not None and not ev.query():
+                if all(existing is not ev for existing in self._pending_load_events):
+                    self._pending_load_events.append(ev)
+        self._append_ready_pages(*chunks)
+
+    def pending_load_events(self) -> list:
+        live = [ev for ev in self._pending_load_events if not ev.query()]
+        self._pending_load_events = live
+        return list(live)
 
     def set_reuse_guard_event(self, event: torch.cuda.Event | None) -> None:
         """Cover KV writes still in flight when the scheduler releases pages.
@@ -189,7 +249,9 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self._staged_guard_event is not None:
             self._staged_guard_event.synchronize()
             self._staged_guard_event = None
-        self.free_pages, _ = torch.sort(self.get_all_free_pages())
+        self.free_pages, _ = torch.sort(
+            torch.cat((self.free_pages, *self.staged_pages))
+        )
         self.staged_pages = []
         self.num_staged_pages = 0
 
@@ -203,8 +265,13 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         num_pages = need_size // self.page_size
         if num_pages > len(self.free_pages):
             self.merge_and_sort_free()
+        if num_pages > len(self.free_pages) and self._pending_until_retire:
+            self._settle_pending(num_pages - len(self.free_pages))
+            self.merge_and_sort_free()
         if num_pages > len(self.free_pages):
             return None
+        if self.forward_steps is not None:
+            self.forward_steps.note_activity()
 
         out_pages = self.free_pages[:num_pages]
         self.free_pages = self.free_pages[num_pages:]
@@ -239,19 +306,19 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.merge_and_sort_free()
 
         if max_new_pages > len(self.free_pages):
-            # The bound cannot prove the pool is deep enough, and both kernels
-            # read past free_pages when it is not: the Triton one out of
-            # bounds, the native one clamping to duplicate rows. Pay for the
-            # exact count before launching. The fast path leaves it until
-            # after, which is what get_num_new_pages' CPU tensors are for.
             if num_new_pages is None:
                 num_new_pages = get_num_new_pages(
                     seq_lens=seq_lens_cpu,
                     page_size=self.page_size,
                     prefix_lens=prefix_lens_cpu,
                 )
+            if num_new_pages > len(self.free_pages) and self._pending_until_retire:
+                self._settle_pending(num_new_pages - len(self.free_pages))
+                self.merge_and_sort_free()
             if num_new_pages > len(self.free_pages):
                 return None
+        if self.forward_steps is not None:
+            self.forward_steps.note_activity()
 
         out_indices = torch.empty(
             (extend_num_tokens,), dtype=torch.int64, device=self.device
@@ -317,8 +384,15 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             page_size=self.page_size,
             decode=True,
         )
+        for a in allocators:
+            if num_new_pages > len(a.free_pages) and a._pending_until_retire:
+                a._settle_pending(num_new_pages - len(a.free_pages))
+                a.merge_and_sort_free()
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
+        for a in allocators:
+            if a.forward_steps is not None:
+                a.forward_steps.note_activity()
 
         out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
         if req_to_token_write is not None:
@@ -410,15 +484,17 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         assert len(torch.unique(pages)) == len(pages)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
-        if self.need_sort:
-            self.staged_pages.extend(page_ids)
-            self.num_staged_pages += sum(ids.numel() for ids in page_ids)
-            if self._reuse_guard_event is not None:
-                # Events come from successive forwards on the same stream, so
-                # the latest also covers writes guarded by earlier events.
-                self._staged_guard_event = self._reuse_guard_event
-        else:
-            self.free_pages = torch.cat((*page_ids, self.free_pages))
+        if self.forward_steps is not None:
+            self.forward_steps.note_activity()
+            key = self.forward_steps.pending_key()
+            if key is not None:
+                step, event = key
+                pages = page_ids[0] if len(page_ids) == 1 else torch.cat(page_ids)
+                self._pending_until_retire = self._pending_until_retire.add(
+                    step, event, pages, int(pages.numel())
+                )
+                return
+        self._append_ready_pages(*page_ids)
 
     def free_group_begin(self):
         super().free_group_begin()
@@ -434,6 +510,17 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self._debug_check_no_duplicate_pages()
 
     def clear(self):
+        if self.forward_steps is not None and self.forward_steps._events:
+            for ev in tuple(self.forward_steps._events.values()):
+                if ev is not None:
+                    ev.synchronize()
+            self.forward_steps._events.clear()
+        for ev in getattr(self, "_pending_load_events", ()):
+            if ev is not None:
+                ev.synchronize()
+        self.sub_pool_name = getattr(self, "sub_pool_name", "paged")
+        self._pending_until_retire = NO_PENDING_PAGES
+        self._pending_load_events: list = []
         # The padded slot 0 is used for writing dummy outputs from padded tokens.
         self.free_pages = torch.arange(
             1, self.num_pages + 1, dtype=torch.int64, device=self.device

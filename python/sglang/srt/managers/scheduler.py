@@ -737,6 +737,7 @@ class Scheduler(
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
+        cache_controller = None
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -825,6 +826,11 @@ class Scheduler(
 
         # Init PD disaggregation; its queues take the request retirer.
         self.init_disaggregation()
+        if (
+            cache_controller is not None
+            and envs.SGLANG_HICACHE_SELECTIVE_LOAD_FENCE.get()
+        ):
+            self._maybe_enable_selective_load_fence(cache_controller)
 
         # Init Ngram Embedding
         self.maybe_init_ngram_embedding()
@@ -5933,6 +5939,68 @@ class Scheduler(
         self.invariant_checker.run(CheckPhase.LAUNCH, batch)
         return launch
 
+    def _maybe_enable_selective_load_fence(self, cache_controller) -> None:
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        alloc = self.token_to_kv_pool_allocator
+        tc = self.tree_cache
+        static_paged = type(alloc) is PagedTokenToKVPoolAllocator
+        static_swa = (
+            type(alloc) is SWATokenToKVPoolAllocator
+            and not alloc.swa_req_ring
+            and type(alloc.full_attn_allocator) is PagedTokenToKVPoolAllocator
+            and type(alloc.swa_attn_allocator) is PagedTokenToKVPoolAllocator
+            and not alloc.full_attn_allocator.need_sort
+            and not alloc.swa_attn_allocator.need_sort
+        )
+        expected_entries = {"kv", "swa"} if static_swa else {"kv"}
+        entry_map = getattr(cache_controller.mem_pool_host, "entry_map", None)
+        eligible = (
+            self.is_generation
+            and get_schedule().launches_before_result
+            and get_parallel().pp_size == 1
+            and self.spec_algorithm.is_none()
+            and not self.enable_unified_memory
+            and not self.enable_unified_cache_external_linker
+            and not decode_offloads_kvcache()
+            and self.disaggregation_mode == DisaggregationMode.NULL
+            and (is_war_barrier_enabled() or _is_hip)
+            and not self.is_hybrid_ssm
+            and (static_paged or static_swa)
+            and alloc.page_size > 1
+            and not alloc.need_sort
+            and alloc.state is None
+            and alloc.storage is None
+            and type(tc) is UnifiedRadixCache
+            and tc.linker is None
+            and tc.buffer_pipeline is None
+            and type(cache_controller) is HybridCacheController
+            and cache_controller.kv_storage is None
+            and cache_controller.mem_pool_device_allocator is alloc
+            and cache_controller.load_fence_stream is self.forward_stream
+            and cache_controller.write_fence_stream is self.forward_stream
+            and cache_controller.forward_on_fence_stream
+            and not cache_controller.enable_storage
+            and isinstance(entry_map, dict)
+            and set(entry_map) == expected_entries
+        )
+        if not eligible:
+            logger.info("HiCache selective load fence: disabled (ineligible)")
+            return
+        alloc.attach_forward_steps()
+        cache_controller.selective_load_fence = forward_steps_of(alloc) is not None
+        logger.info(
+            "HiCache selective load fence: enabled=%s alloc=%s entries=%s",
+            cache_controller.selective_load_fence,
+            type(alloc).__name__,
+            sorted(str(k) for k in entry_map),
+        )
+
     def _on_step_forward_recorded(self, forward_done) -> bool:
         """The launched step's forward is enqueued and ``forward_done`` records
         its end; pages freed from now on wait for it. Returns whether the pool
@@ -6293,6 +6361,13 @@ class Scheduler(
                                     written_tokens=batch.out_cache_loc,
                                 )
                             )
+                        elif (
+                            forward_steps_of(self.token_to_kv_pool_allocator)
+                            is not None
+                        ):
+                            forward_done = self.device_module.Event()
+                            forward_done.record(stream=self.forward_stream)
+                            self._on_step_forward_recorded(forward_done)
                         # FIXME(lsyin): maybe move this to forward_batch_generation
                         batch_result.copy_done = self.device_module.Event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
